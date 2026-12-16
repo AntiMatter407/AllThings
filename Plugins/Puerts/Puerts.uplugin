@@ -1,0 +1,15 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "928e7056",
+    "FriendlyName": "Puerts (QuickJS)",
+    "CreatedBy": "Tencent Corporation",
+    "EnabledByDefault": false,
+    "CanContainContent": true,
+    "CanBeUsedWithUnrealHeaderTool": true,
+    "Modules": [
+        { "Name": "ScriptEnv", "Type": "Runtime", "LoadingPhase": "PreDefault" },
+        { "Name": "PapiQuickjs", "Type": "Runtime", "LoadingPhase": "PreDefault" },
+        { "Name": "ParamDefaultValueMetas", "Type": "Program", "LoadingPhase": "PostConfigInit" }
+    ]
+}

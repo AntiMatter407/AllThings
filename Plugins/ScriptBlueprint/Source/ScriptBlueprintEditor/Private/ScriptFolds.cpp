@@ -1,0 +1,130 @@
+#include "ScriptFolds.h"
+#include "Algo/Count.h"
+
+namespace ScriptBlueprint
+{
+    // Only the display buffer contains this suffix. Never serialize a projection.
+    static const FString FoldSuffix = TEXT("  /*…*/");
+
+    void FScriptFolds::Parse(const FString& Source)
+    {
+        Ends.Reset();
+        TArray<int32> Stack;
+        bool Comment = false;
+        TCHAR Quote = 0;
+        int32 Line = 0;
+        for (int32 I = 0; I < Source.Len(); ++I)
+        {
+            const TCHAR C = Source[I], Next = I+1 < Source.Len() ? Source[I+1] : 0;
+            if (C == '\n') { ++Line; if (Quote != '\x60') Quote = 0; continue; }
+            if (Comment)
+            {
+                if (C == '*' && Next == '/') { Comment = false; ++I; }
+                continue;
+            }
+            if (Quote)
+            {
+                if (C == '\\' && Next && Next != '\n') ++I;
+                else if (C == Quote) Quote = 0;
+                continue;
+            }
+            if (C == '/' && Next == '/') { while (I+1 < Source.Len() && Source[I+1] != '\n') ++I; continue; }
+            if (C == '/' && Next == '*') { Comment = true; ++I; continue; }
+            if (C == '"' || C == '\'' || C == '\x60') { Quote = C; continue; }
+            if (C == '{' || C == '[') Stack.Add(Line);
+            if ((C == '}' || C == ']') && Stack.Num())
+            {
+                const int32 Start = Stack.Pop();
+                if (Start < Line) Ends.Add(Start,Line);
+            }
+        }
+        // Group consecutive declarations without adding section comments to the file.
+        TArray<FString> Lines;
+        Source.ParseIntoArray(Lines,TEXT("\n"),false);
+        int32 First = INDEX_NONE, Last = INDEX_NONE, Kind = 0;
+        for (int32 I = 0; I <= Lines.Num(); ++I)
+        {
+            const FString S = I < Lines.Num() ? Lines[I].TrimStart() : FString();
+            const int32 Type = S.StartsWith(TEXT("@SB.Property(")) ? 1 :
+                (S.StartsWith(TEXT("@SB.Component(")) || S.StartsWith(TEXT("@SB.RootComponent("))) ? 2 : 0;
+            if (Kind && (Type != Kind || I != Last+1))
+            {
+                if (Last > First+1) Ends.Add(First+1,Last);
+                Kind = 0;
+            }
+            if (!Type || I+1 >= Lines.Num() || !Lines[I+1].TrimEnd().EndsWith(TEXT(";"))) continue;
+            if (!Kind) First = I;
+            Kind = Type;
+            Last = ++I;
+        }
+    }
+
+    void FScriptFolds::SetDepth(int32 Depth)
+    {
+        Closed.Reset();
+        TArray<int32> Starts, Stack;
+        Ends.GetKeys(Starts);
+        Starts.Sort();
+        for (int32 Start : Starts)
+        {
+            while (Stack.Num() && Stack.Last() <= Start) Stack.Pop();
+            if (Stack.Num() >= Depth) Closed.Add(Start);
+            Stack.Add(Ends[Start]);
+        }
+    }
+
+    void FScriptFolds::Project(const FString& Source)
+    {
+        View.Reset();
+        Rows.Reset();
+        Hidden.Reset();
+        TArray<FString> Lines;
+        Source.ParseIntoArray(Lines,TEXT("\n"),false);
+        if (!Lines.Num()) Lines.AddDefaulted();
+        if (Source.Contains(FoldSuffix)) Closed.Reset();
+        for (int32 I = 0; I < Lines.Num(); ++I)
+        {
+            if (I) View += TEXT("\n");
+            Rows.Add(I);
+            View += Lines[I];
+            if (!Closed.Contains(I) || !Ends.Contains(I)) continue;
+            const int32 Last = Ends[I];
+            FString Body;
+            while (I < Last) Body += TEXT("\n") + Lines[++I];
+            Hidden.Add(MoveTemp(Body));
+            View += FoldSuffix;
+        }
+    }
+
+    bool FScriptFolds::Edit(const FString& Input, FString& Source)
+    {
+        if (Hidden.IsEmpty()) Source = Input;
+        else
+        {
+            FString Full;
+            int32 Offset = 0;
+            for (const FString& Body : Hidden)
+            {
+                int32 Pos = Input.Find(FoldSuffix, ESearchCase::CaseSensitive, ESearchDir::FromStart, Offset);
+                if (Pos < 0) return false;
+                Full += Input.Mid(Offset,Pos-Offset) + Body;
+                Offset = Pos + FoldSuffix.Len();
+            }
+            if (Input.Find(FoldSuffix, ESearchCase::CaseSensitive, ESearchDir::FromStart,Offset) >= 0) return false;
+            Full += Input.Mid(Offset);
+            Source = MoveTemp(Full);
+        }
+        // Move fold anchors with line insertions above them.
+        int32 Prefix = 0, Line = 0;
+        while (Prefix < Input.Len() && Prefix < View.Len() && Input[Prefix] == View[Prefix])
+            if (View[Prefix++] == '\n') ++Line;
+        const int32 Delta = Algo::Count(Input,'\n') - Algo::Count(View,'\n');
+        TSet<int32> Moved;
+        for (int32 Start : Closed) Moved.Add(Start >= SourceLine(Line) ? Start + Delta : Start);
+        Parse(Source);
+        Closed = MoveTemp(Moved);
+        Project(Source);
+        if (!Input.Equals(View,ESearchCase::CaseSensitive)) { Closed.Reset(); Project(Source); }
+        return true;
+    }
+}

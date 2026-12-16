@@ -1,0 +1,17 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "0.1.0",
+    "FriendlyName": "ScriptBlueprint",
+    "Description": "Script integration for Blueprint assets.",
+    "Category": "Scripting",
+    "EnabledByDefault": false,
+    "CanContainContent": false,
+    "Plugins": [
+        { "Name": "Puerts", "Enabled": true }
+    ],
+    "Modules": [
+        { "Name": "ScriptBlueprintRuntime", "Type": "Runtime", "LoadingPhase": "Default" },
+        { "Name": "ScriptBlueprintEditor", "Type": "Editor", "LoadingPhase": "Default" }
+    ]
+}

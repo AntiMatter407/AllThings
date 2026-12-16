@@ -1,0 +1,26 @@
+/Binaries/
+/DerivedDataCache/
+/Intermediate/
+/Plugins/ScriptBlueprint/Binaries/
+/Plugins/ScriptBlueprint/Intermediate/
+/Plugins/Puerts/Binaries/
+/Plugins/Puerts/Intermediate/
+/Plugins/Puerts/Source/CSharpParamDefaultValueMetas/obj/
+/Saved/
+/.vs/
+*.sln
+*.slnx
+*.VC.db
+
+# 编辑器/IDE 本地状态
+/.idea/
+*.user
+*.suo
+*.opensdf
+*.sdf
+
+# Node 依赖（保留 package.json 与 package-lock.json）
+node_modules/
+
+# 编辑器/烘焙生成的打开顺序日志
+/Build/Windows/FileOpenOrder/*.log
