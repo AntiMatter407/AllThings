@@ -1,6 +1,13 @@
 {
   "name": "blueprintscript-compiler",
   "private": true,
-  "scripts": { "test": "node --test compiler.test.cjs", "compile": "node compiler.cjs" },
+  "engines": { "node": ">=18", "npm": ">=9" },
+  "scripts": {
+    "check": "node check-dependencies.cjs",
+    "pretest": "npm run check",
+    "test": "node --test compiler.test.cjs",
+    "precompile": "npm run check",
+    "compile": "node compiler.cjs"
+  },
   "dependencies": { "typescript": "5.9.3" }
 }

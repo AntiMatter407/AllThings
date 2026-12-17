@@ -19,8 +19,10 @@
 *.opensdf
 *.sdf
 
-# Node 依赖（保留 package.json 与 package-lock.json）
+# Node 依赖（仅同步 BlueprintScript 固定版本的 TypeScript）
 node_modules/
+!/Plugins/BlueprintScript/Tools/TypeScript/node_modules/
+!/Plugins/BlueprintScript/Tools/TypeScript/node_modules/typescript/
 
 # 编辑器/烘焙生成的打开顺序日志
 /Build/Windows/FileOpenOrder/*.log

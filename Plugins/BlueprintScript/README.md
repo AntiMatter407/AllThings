@@ -1,12 +1,29 @@
 # BlueprintScript 的普通 Actor 和 Object 蓝图同步
 
-## P3 单文件编译
+## 依赖总览
 
-在项目根目录执行以下命令。首次安装或锁文件变更后执行 npm ci。
+| 范围 | 模块或工具 | 用途与安装方式 |
+|---|---|---|
+| UE Runtime | Core、CoreUObject、Engine、Projects、Puerts 928e7056 的 ScriptEnv 与 PapiQuickjs | 运行时脚本环境和 QuickJS。BlueprintScript 插件声明依赖 Puerts，项目启用 BlueprintScript 时由 UE 解析插件依赖。 |
+| UE Editor | Core、CoreUObject、Engine、Slate、SlateCore、UnrealEd、Kismet、BlueprintGraph、BlueprintScriptRuntime、AssetRegistry、DeveloperSettings、InputCore、Json、UMG、RenderCore、Projects | 蓝图同步、编辑器界面、反射和离线命令。由 Editor 模块 Build.cs 声明。 |
+| TS 结构工具 | Node.js 18 或更新版本、npm 9 或更新版本、TypeScript 5.9.3 | Node.js 需在启动 Unreal Editor 的进程 PATH 中。TypeScript 5.9.3 包本体由 Git 同步到本工具目录的 `node_modules`。 |
+| Node 内置模块 | `node:fs`、`node:path`、`node:crypto`、`node:test` | 文件读写、路径、哈希和自动化测试，不需要额外 npm 包。 |
+
+Node 与 TypeScript 用于单文件编译、变量和组件结构同步、离线 TS 导入预检。它们属于编辑和开发工具依赖，游戏运行时不加载 Node 或 npm 包。仓库只跟踪 BlueprintScript 所需的 TypeScript 5.9.3 包本体，其它 npm 安装产物和缓存仍保持忽略。新检出后确认 Node 已安装并在 PATH 中，运行依赖检查：
 
 ```powershell
 Set-Location Plugins/BlueprintScript/Tools/TypeScript
-npm ci --ignore-scripts
+npm run check
+```
+
+如需按锁文件重新安装依赖，可运行 `npm ci --ignore-scripts`。编辑器的结构同步会在调用 Node 前检查 TypeScript 文件是否存在。Node 不在 PATH 时，请先更新 PATH 并重新启动 Unreal Editor。
+
+## P3 单文件编译
+
+在项目根目录执行以下命令。TypeScript 5.9.3 已随仓库同步。需要按锁文件重装时先执行 `npm ci --ignore-scripts`。
+
+```powershell
+Set-Location Plugins/BlueprintScript/Tools/TypeScript
 npm test
 node compiler.cjs ../../../../Scripts/BlueprintScriptTests/BP_P1_Script.ts
 ```
@@ -78,7 +95,7 @@ node compiler.cjs ../../../../Scripts/BlueprintScriptTests/BP_P1_Script.ts
 
 ## 本类变量的双向修改
 
-结构编辑需要 PATH 中的 Node.js 和插件 Tools/TypeScript 下用 npm ci 安装的依赖。直接在类内声明字段即可。
+结构编辑需要 PATH 中的 Node.js 和仓库同步的 TypeScript 5.9.3 包。直接在类内声明字段即可。
 
 ```ts
 	@BS.Property()

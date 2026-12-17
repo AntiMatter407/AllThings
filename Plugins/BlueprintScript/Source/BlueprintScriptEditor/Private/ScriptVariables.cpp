@@ -55,8 +55,25 @@ namespace BlueprintScript
             TSharedPtr<FJsonObject>& Result, FText& Problem)
         {
             const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BlueprintScript"));
-            if (!Plugin) return false;
-            const FString Tool = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Tools/TypeScript/variables.cjs"));
+            if (!Plugin)
+            {
+                Problem = FText::FromString(TEXT("BlueprintScript plugin is unavailable."));
+                return false;
+            }
+            const FString ToolDirectory = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Tools/TypeScript"));
+            const FString Tool = ToolDirectory / TEXT("variables.cjs");
+            if (!FPaths::FileExists(Tool))
+            {
+                Problem = FText::FromString(FString::Printf(TEXT("BlueprintScript TypeScript tool is missing: %s"), *Tool));
+                return false;
+            }
+            const FString TypeScriptModule = ToolDirectory / TEXT("node_modules/typescript/lib/typescript.js");
+            if (!FPaths::FileExists(TypeScriptModule))
+            {
+                Problem = FText::FromString(FString::Printf(
+                    TEXT("BlueprintScript TypeScript dependency is not installed. Run `npm ci --ignore-scripts` in `%s`."), *ToolDirectory));
+                return false;
+            }
             const FString Dir = FPaths::ConvertRelativePathToFull(FPaths::ProjectIntermediateDir() / TEXT("BlueprintScript"));
             IFileManager::Get().MakeDirectory(*Dir,true);
             const FString Input = Dir / (FGuid::NewGuid().ToString() + TEXT(".json"));
@@ -77,11 +94,20 @@ namespace BlueprintScript
             if (!FFileHelper::SaveStringToFile(Data,*Input,FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
             int32 Code = -1;
             const FString Args = FString::Printf(TEXT("\"%s\" \"%s\" \"%s\""),*Tool,*Input,*Output);
-            if (!FPlatformProcess::ExecProcess(TEXT("node"),*Args,&Code,nullptr,&Error) || Code != 0 ||
-                !FFileHelper::LoadFileToString(Data,*Output) ||
+            if (!FPlatformProcess::ExecProcess(TEXT("node"),*Args,&Code,nullptr,&Error))
+            {
+                Problem = FText::FromString(TEXT("Could not start Node.js. Install Node.js 18 or newer, add it to PATH, and restart Unreal Editor."));
+                return false;
+            }
+            if (Code != 0)
+            {
+                Problem = FText::FromString(Error.IsEmpty() ? TEXT("BlueprintScript TypeScript processing failed. Run `npm run check` in the TypeScript tools directory.") : Error);
+                return false;
+            }
+            if (!FFileHelper::LoadFileToString(Data,*Output) ||
                 !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Data),Result))
             {
-                Problem = FText::FromString(Error.IsEmpty() ? TEXT("Check Node.js and BlueprintScript/Tools/TypeScript (npm ci).") : Error);
+                Problem = FText::FromString(TEXT("BlueprintScript TypeScript processing produced no valid result."));
                 return false;
             }
             return true;

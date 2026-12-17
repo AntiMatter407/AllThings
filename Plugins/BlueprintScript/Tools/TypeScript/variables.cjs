@@ -1,4 +1,14 @@
-const ts = require("typescript");
+const loadTypeScript = require("./check-dependencies.cjs");
+let ts;
+try {
+    ts = loadTypeScript();
+} catch (error) {
+    if (require.main === module) {
+        console.error(error.message);
+        process.exit(1);
+    }
+    throw error;
+}
 const fs = require("node:fs");
 const { annotations, fieldSignature, fail } = require("./compiler.cjs");
 
