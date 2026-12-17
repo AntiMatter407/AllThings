@@ -4,14 +4,15 @@
 
 namespace BlueprintScript
 {
-    // One edit buffer per open Script tab. Never use the Blueprint package as a source cache.
+    // Unsaved drafts stay outside the package.
     struct FScriptDocument
     {
         FString Path;
         FString Text;
         FString Baseline;
         FString SyncedBody;
-        FString SyncedSource;
+        bool UsesCRLF() const { return bCRLF; }
+        bool UsesBOM() const { return bBOM; }
         // Defer source refactoring until the Blueprint is saved.
         FString RenameInput;
         FString RenameOutput;

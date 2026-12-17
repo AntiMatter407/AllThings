@@ -3,6 +3,13 @@ declare module "blueprintscript" {
 		type int32 = number;
 		type float = number;
 		type double = number;
+		type Name = string;
+		type SoftObject = string | null;
+		type Vector = { X?: number, Y?: number, Z?: number };
+		type Rotator = { Pitch?: number, Yaw?: number, Roll?: number };
+		type LinearColor = { R?: number, G?: number, B?: number, A?: number };
+		type Set<T> = T[];
+		type Map<T> = Record<string,T>;
 		type Ref<T> = T;
 		type Out<T> = T;
 		type Options = { flags?: string[], category?: string, editable?: boolean };
@@ -20,7 +27,9 @@ declare module "blueprintscript" {
 		function Dispatcher(): PropertyDecorator;
 		function Function(options?: Options & { renameFrom?: string }): MethodDecorator;
 		function Event(options?: Options): MethodDecorator;
-		function Override(owner: Owner): MethodDecorator;
+		function Override(owner?: Owner): MethodDecorator & PropertyDecorator;
+		function Field(): PropertyDecorator;
+		function Method(): MethodDecorator;
 		function Implement(type: unknown): MethodDecorator;
 		function Bind(target: unknown, name: string): MethodDecorator;
 		function Graph(options: {description: string}): MethodDecorator;

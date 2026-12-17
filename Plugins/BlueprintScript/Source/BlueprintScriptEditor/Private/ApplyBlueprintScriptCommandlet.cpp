@@ -12,7 +12,8 @@
 #include "Misc/SecureHash.h"
 #include "UObject/SavePackage.h"
 
-static int32 ProcessBlueprintScript(UBlueprint* BP, bool Apply, const FString* NewSource, const FString& Before)
+static int32 ProcessBlueprintScript(UBlueprint* BP, bool Apply, const FString* NewSource, const FString& Before,
+    TSet<UBlueprint*>& Propagated)
 {
     using namespace BlueprintScript;
     auto Fail = [](const FString& Reason)
@@ -27,20 +28,16 @@ static int32 ProcessBlueprintScript(UBlueprint* BP, bool Apply, const FString* N
     FScriptDocument Doc;
     Doc.Path = BoundPath(*BP);
     if (Doc.Path.IsEmpty() || !Doc.Reload(false)) return Fail(TEXT("Cannot read bound script: ") + Doc.Path);
-    const FString Name = FPaths::GetBaseFilename(Doc.Path);
     if (NewSource && !Doc.Text.Equals(*NewSource,ESearchCase::CaseSensitive)) return Fail(TEXT("Source changed during creation"));
-    if (!SyncActor(*BP,Doc,EActorTransfer::Load)) return Fail(TEXT("Import rejected. ") + Doc.Problem.ToString());
-    const FString Expected = ActorSource(*BP,Name);
-    if (Before.Equals(Expected,ESearchCase::CaseSensitive))
+    FString Expected;
+    bool Changed;
+    if (!ImportActor(*BP,Doc,Before,Expected,Changed,&Propagated)) return Fail(TEXT("Import rejected. ") + Doc.Problem.ToString());
+    if (!Changed && !Propagated.Contains(BP))
     {
         UE_LOG(LogTemp,Display,TEXT("BlueprintScript: NO CHANGE %s"),*Asset);
         return 0;
     }
     UE_LOG(LogTemp,Display,TEXT("BlueprintScript: %s -> %s\nBefore:\n%sAfter:\n%s"),*Doc.Path,*Asset,*Before,*Expected);
-    FKismetEditorUtilities::CompileBlueprint(BP);
-    if ((BP->Status != BS_UpToDate && BP->Status != BS_UpToDateWithWarnings) ||
-        !Expected.Equals(ActorSource(*BP,Name),ESearchCase::CaseSensitive))
-        return Fail(TEXT("Compilation failed or changed the imported values"));
     if (!Apply)
     {
         UE_LOG(LogTemp,Display,TEXT("BlueprintScript: PREVIEW ONLY"));
@@ -267,7 +264,8 @@ int32 UApplyBlueprintScriptCommandlet::Main(const FString& Params)
         const FString Name = FPaths::GetBaseFilename(BlueprintScript::DefaultPath(*BP));
         Baselines.Add(BP,NewSources.Contains(BP->GetOutermost()->GetName()) ? FString() : BlueprintScript::ActorSource(*BP,Name));
     }
+    TSet<UBlueprint*> Propagated;
     for (auto* BP : Work)
-        if (ProcessBlueprintScript(BP,Apply,NewSources.Find(BP->GetOutermost()->GetName()),Baselines.FindChecked(BP))) return 1;
+        if (ProcessBlueprintScript(BP,Apply,NewSources.Find(BP->GetOutermost()->GetName()),Baselines.FindChecked(BP),Propagated)) return 1;
     return 0;
 }

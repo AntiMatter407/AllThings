@@ -1,4 +1,8 @@
 #include "ActorScript.h"
+#include "ScriptValues.h"
+#include "UObject/MetaData.h"
+#include "UObject/UObjectIterator.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "ScriptVariables.h"
 #include "ScriptFunctions.h"
 #include "ScriptComponents.h"
@@ -51,6 +55,8 @@ namespace BlueprintScript
             bool Writable;
             USCS_Node* InheritedNode;
             FStructProperty* Transform = nullptr;
+            bool Complex = false;
+            TSharedPtr<Values::FPending> Pending;
             void* Container(UObject* Owner) const
             {
                 return Transform ? Transform->ContainerPtrToValuePtr<void>(Owner) : Owner;
@@ -76,14 +82,13 @@ namespace BlueprintScript
                         Group.Add(It->GetName(), FTarget{O, Base, *It, Writable, InheritedNode});
                     else if (auto* Struct = CastField<FStructProperty>(*It))
                     {
-                        if (!O->IsA<USceneComponent>() ||
-                            (Struct->GetFName() != TEXT("RelativeLocation") &&
-                             Struct->GetFName() != TEXT("RelativeRotation") &&
-                             Struct->GetFName() != TEXT("RelativeScale3D"))) continue;
-                        for (TFieldIterator<FDoubleProperty> Axis(Struct->Struct); Axis; ++Axis)
+                        if (Values::TypeOf(Struct).IsEmpty()) continue;
+                        for (TFieldIterator<FNumericProperty> Axis(Struct->Struct); Axis; ++Axis)
                             Group.Add(Struct->GetName()+TEXT(".")+Axis->GetName(),
                                 FTarget{O, Base, *Axis, Writable, InheritedNode, Struct});
                     }
+                    else if (!Values::TypeOf(*It).IsEmpty())
+                        Group.Add(It->GetName(),FTarget{O,Base,*It,Writable,InheritedNode,nullptr,true});
                 }
             };
             auto* CDO = Class->GetDefaultObject();
@@ -125,6 +130,13 @@ namespace BlueprintScript
                 for (auto& Item : Group.Value)
                 {
                     auto& T = Item.Value;
+                    if (T.Complex)
+                    {
+                        const void* Data=T.Pending ? T.Pending->Data : T.P->ContainerPtrToValuePtr<void>(T.Object);
+                        if (!T.P->Identical(Data,T.P->ContainerPtrToValuePtr<void>(T.Base)))
+                            Values->SetField(Item.Key,BlueprintScript::Values::Encode(T.P,Data));
+                        continue;
+                    }
                     const double* Edit = Updates.Find(&T);
                     double V = Edit ? *Edit : Read(T.P,T.Container(T.Object));
                     if (V == Read(T.P,T.Container(T.Base))) continue;
@@ -251,6 +263,7 @@ namespace BlueprintScript
             {
                 auto* Prop = Defaults ? BP.GeneratedClass->FindPropertyByName(Var.VarName) : nullptr;
                 FString Type, Value;
+                bool Complex=false;
                 if (auto* Bool = CastField<FBoolProperty>(Prop))
                 {
                     Type = TEXT("boolean");
@@ -272,6 +285,13 @@ namespace BlueprintScript
                         if (Result.ec == std::errc{}) { *Result.ptr = 0; Value = UTF8_TO_TCHAR(Buffer); }
                     }
                 }
+                else if (Prop && !(Type=Values::TypeOf(Prop)).IsEmpty())
+                {
+                    Complex=true;
+                    Values::FPending Empty(Prop);
+                    const void* Data=Prop->ContainerPtrToValuePtr<void>(Defaults);
+                    if (!Prop->Identical(Data,Empty.Data)) Value=Values::Literal(Values::Encode(Prop,Data));
+                }
                 else
                 {
                     BeginMember();
@@ -284,7 +304,7 @@ namespace BlueprintScript
                 FString Prefix = TEXT("\t") + Var.VarName.ToString() + TEXT(": ") + Type + TEXT(" = ");
                 FString Unset = TEXT("\t") + Var.VarName.ToString() + TEXT("!: ") + Type + TEXT(";");
                 Fields.Add(Lines.Num(), FFieldLine{Prop, Prefix, Unset});
-                Lines.Add(Read(Prop, Defaults) == 0 ? Unset : Prefix + Value + TEXT(";"));
+                Lines.Add((Complex ? Value.IsEmpty() : Read(Prop, Defaults)==0) ? Unset : Prefix + Value + TEXT(";"));
             }
             return FString::Join(Lines, TEXT("\n")) + TEXT("\n");
         }
@@ -294,8 +314,164 @@ namespace BlueprintScript
     FString ActorSource(const UBlueprint& BP, const FString& Name)
     {
         TMap<int32, ActorFields::FFieldLine> Fields;
-        return TEXT("import * as UE from \"ue\";\nimport { BS } from \"blueprintscript\";\n\n")
-            + ActorFields::Describe(BP, Name, Fields) + TEXT("}\n");
+        FString Source = TEXT("import * as UE from \"ue\";\nimport { BS } from \"blueprintscript\";\n\n")
+            + ActorFields::Describe(BP, Name, Fields);
+        // Signatures affect persistence. Graph IDs and editor ownership do not.
+        FJsonObject State;
+        AddFunctionState(BP,State);
+        for (const auto& Entry : State.GetArrayField(TEXT("functions")))
+        {
+            const auto& Row = Entry->AsObject();
+            const FString Method = Row->GetStringField(TEXT("name"));
+            const FString Category = Row->GetStringField(TEXT("category"));
+            FString Options;
+            if (!Category.IsEmpty())
+            {
+                FString Quoted;
+                auto Writer = TJsonWriterFactory<TCHAR,TCondensedJsonPrintPolicy<TCHAR>>::Create(&Quoted);
+                Writer->WriteValue(Category);
+                Writer->Close();
+                Options = TEXT("{ category: ")+Quoted+TEXT(" }");
+            }
+            TArray<FString> Args;
+            for (const auto& Param : Row->GetArrayField(TEXT("parameters")))
+                Args.Add(Param->AsObject()->GetStringField(TEXT("name"))+TEXT(": ")+Param->AsObject()->GetStringField(TEXT("type")));
+            Source += TEXT("\n\t@BS.Function(")+Options+TEXT(")\n\t")+Method+TEXT("(")+FString::Join(Args,TEXT(", "))+
+                TEXT("): ")+Row->GetStringField(TEXT("returnType"))+TEXT(" {\n\t\tthrow new Error(\"Implement ")+Method+TEXT(" in TypeScript\");\n\t}\n");
+        }
+        return Source + TEXT("}\n");
+    }
+
+    static const FName SourceKey(TEXT("BlueprintScript.SourceV1"));
+
+    bool RebuildSource(UBlueprint& BP, const FString& Name, FString& Source, FText& Problem)
+    {
+        const FString Stored = BP.GetOutermost()->GetMetaData().GetValue(&BP,SourceKey);
+        if (Stored.IsEmpty())
+        {
+            Source = ActorSource(BP,Name);
+            if (Source.Contains(TEXT("@BS.Component(")) || Source.Contains(TEXT("@BS.RootComponent(")) ||
+                Source.Contains(TEXT("overrides:")))
+            {
+                TMap<int32,ActorFields::FFieldLine> Fields;
+                TSharedPtr<FJsonObject> Patch;
+                if (!PlanSource(BP,ActorFields::Describe(BP,Name,Fields),Source,false,Patch,Problem,true)) return false;
+                Source=Patch->GetStringField(TEXT("source"));
+            }
+            return true;
+        }
+        TMap<int32,ActorFields::FFieldLine> Fields;
+        TSharedPtr<FJsonObject> Patch;
+        if (!PlanSource(BP,ActorFields::Describe(BP,Name,Fields),Stored.Mid(2),false,Patch,Problem)) return false;
+        Source = Patch->GetStringField(TEXT("source"));
+        if (Stored[0]=='1') Source.ReplaceInline(TEXT("\n"),TEXT("\r\n"));
+        if (Stored[1]=='1') Source.InsertAt(0,TCHAR(0xfeff));
+        return true;
+    }
+
+    // Capture inheritance before changing any parent defaults. Never keep property or
+    // template pointers across a structural compile. Each level reads its updated parent.
+    struct FInheritedDefaults
+    {
+        UBlueprint* Child;
+        int32 Depth;
+        TMap<FString,TSet<FString>> Following;
+
+        void Capture()
+        {
+            for (const auto& Group : ActorFields::Collect(*Child))
+                for (const auto& Item : Group.Value)
+                {
+                    const auto& T=Item.Value;
+                    if (T.Object==T.Base || (!Group.Key.IsEmpty() && !T.InheritedNode && !T.Base->HasAnyFlags(RF_DefaultSubObject))) continue;
+                    if (T.P->Identical_InContainer(T.Container(T.Object),T.Container(T.Base)))
+                        Following.FindOrAdd(Group.Key).Add(Item.Key);
+                }
+        }
+
+        void Propagate(TSet<UBlueprint*>* Propagated) const
+        {
+            for (const auto& Group : ActorFields::Collect(*Child))
+            {
+                const auto* Keys=Following.Find(Group.Key);
+                if (!Keys) continue;
+                for (const auto& Item : Group.Value)
+                {
+                    const auto& T=Item.Value;
+                    auto* Defaults=Child->GeneratedClass->GetDefaultObject();
+                    if (!Keys->Contains(Item.Key) || T.Object==T.Base ||
+                        (T.Object!=Defaults && !T.Object->IsIn(Child->GeneratedClass) && !T.Object->IsIn(Defaults))) continue;
+                    void* To=T.Container(T.Object);
+                    void* From=T.Container(T.Base);
+                    if (T.P->Identical_InContainer(To,From)) continue;
+                    T.Object->Modify();
+                    T.P->CopyCompleteValue_InContainer(To,From);
+                    Child->MarkPackageDirty();
+                    if (Propagated) Propagated->Add(Child);
+                }
+            }
+        }
+    };
+
+    static bool ImportLocal(UBlueprint& BP, FScriptDocument& Doc, const FString& Before, FString& After, bool& Changed)
+    {
+        if (!SyncActor(BP,Doc,EActorTransfer::Load)) return false;
+        const FString Name = FPaths::GetBaseFilename(Doc.Path);
+        After = ActorSource(BP,Name);
+        Changed = !Before.Equals(After,ESearchCase::CaseSensitive);
+        const FString Previous = BP.GetOutermost()->GetMetaData().GetValue(&BP,SourceKey);
+        if (!Changed && Previous.IsEmpty()) return true;
+        // Structural writers compile their changes. Reinstancing for a value edit invalidates live CDO references.
+        if (Before.IsEmpty() || BP.Status == BS_Dirty) FKismetEditorUtilities::CompileBlueprint(&BP);
+        if ((BP.Status != BS_UpToDate && BP.Status != BS_UpToDateWithWarnings) ||
+            !After.Equals(ActorSource(BP,Name),ESearchCase::CaseSensitive))
+        {
+            Doc.Problem = Label(TEXT("蓝图编译失败或编译后描述发生变化。"),TEXT("Compilation failed or changed the imported Blueprint."));
+            return false;
+        }
+        FScriptDocument Projection = Doc;
+        if (!SyncActor(BP,Projection,EActorTransfer::PreviewExport)) { Doc.Problem=Projection.Problem; return false; }
+        // Two prefix flags preserve CRLF and UTF-8 BOM across a missing-file rebuild.
+        const FString Stored = FString::Printf(TEXT("%d%d"),Doc.UsesCRLF(),Doc.UsesBOM()) + Projection.Text;
+        if (!Previous.Equals(Stored,ESearchCase::CaseSensitive))
+        {
+            BP.GetOutermost()->GetMetaData().SetValue(&BP,SourceKey,*Stored);
+            BP.MarkPackageDirty();
+            Changed = true;
+        }
+        return true;
+    }
+
+    bool ImportActor(UBlueprint& BP, FScriptDocument& Doc, const FString& Before, FString& After, bool& Changed,
+        TSet<UBlueprint*>* Propagated)
+    {
+        TArray<FInheritedDefaults> Children;
+        if (BP.GeneratedClass)
+        {
+            for (TObjectIterator<UBlueprint> It; It; ++It)
+            {
+                if (*It==&BP || !It->GeneratedClass || !It->ParentClass ||
+                    !It->ParentClass->IsChildOf(BP.GeneratedClass) || !IsActorScript(**It)) continue;
+                int32 Depth=0;
+                for (UClass* C=It->ParentClass; C; C=C->GetSuperClass()) ++Depth;
+                Children.Add(FInheritedDefaults{*It,Depth,{}});
+                Children.Last().Capture();
+            }
+        }
+        if (!ImportLocal(BP,Doc,Before,After,Changed)) return false;
+        if (Changed)
+        {
+            Children.Sort([](const auto& A,const auto& B){return A.Depth<B.Depth;});
+            for (const auto& Child : Children) Child.Propagate(Propagated);
+        }
+        return true;
+    }
+
+    bool ImportActor(UBlueprint& BP, FScriptDocument& Doc)
+    {
+        FString After;
+        bool Changed;
+        return ImportActor(BP,Doc,ActorSource(BP,FPaths::GetBaseFilename(Doc.Path)),After,Changed);
     }
 
     void RelocateSource(FString& Source, const UBlueprint& BP, const FString& Previous, const FString& Next)
@@ -376,9 +552,6 @@ namespace BlueprintScript
         const FString Current = Describe(BP,Name,Fields);
         const bool Pending = !Doc.RenameInput.IsEmpty() && Doc.RenameInput.Equals(Doc.Text,ESearchCase::CaseSensitive);
         const FString& InputSource = Pending ? Doc.RenameOutput : Doc.Text;
-        if ((Direction == EActorTransfer::Load || Direction == EActorTransfer::Compare) &&
-            Current.Equals(Doc.SyncedBody,ESearchCase::CaseSensitive) &&
-            Doc.Text.Equals(Doc.SyncedSource,ESearchCase::CaseSensitive)) return true;
         auto Export = [&](const FString& Body)
         {
             TSharedPtr<FJsonObject> Patch;
@@ -387,7 +560,6 @@ namespace BlueprintScript
             if (Direction != EActorTransfer::PreviewExport)
             {
                 Doc.SyncedBody = Body;
-                Doc.SyncedSource = Doc.Text;
                 Doc.RenameInput.Reset();
                 Doc.RenameOutput.Reset();
                 RememberVariables(BP);
@@ -407,7 +579,6 @@ namespace BlueprintScript
             return Export(Current);
         }
         TSharedPtr<FJsonObject> Plan;
-        Doc.SyncedSource.Reset();
         if (!PlanSource(BP,Current,InputSource,true,Plan,Doc.Problem)) return false;
         if (Plan->GetBoolField(TEXT("graphChanged")))
         {
@@ -465,7 +636,6 @@ namespace BlueprintScript
                 Doc.RenameInput = Doc.Text;
                 Doc.RenameOutput = Normalized;
             }
-            else if (!Pending && !Doc.Text.Contains(TEXT("renameFrom"))) Doc.SyncedSource = Doc.Text;
             RememberVariables(BP);
             const auto& FunctionRows = Plan->GetArrayField(TEXT("functions"));
             const auto& RemovedFunctions = Plan->GetArrayField(TEXT("removedFunctions"));
@@ -477,6 +647,7 @@ namespace BlueprintScript
         Old.ParseIntoArray(After,TEXT("\n"),false);
         if (Before.IsEmpty() || Before.Num() != After.Num()) return Reject();
         TMap<FProperty*, double> Edits;
+        TArray<TSharedPtr<Values::FPending>> ComplexEdits;
         auto Targets = Collect(BP);
         FUpdates Updates;
         if (bOverridesChanged)
@@ -506,7 +677,7 @@ namespace BlueprintScript
                 {
                     const FString FieldName(*Pair.Key);
                     if (FieldName.Contains(TEXT("."))) return Reject();
-                    if (Pair.Value->Type == EJson::Object)
+                    if (Pair.Value->Type == EJson::Object && !Group.Value.Contains(FieldName))
                     {
                         const auto& Axes = Pair.Value->AsObject()->Values;
                         if (Axes.IsEmpty()) return Reject();
@@ -526,6 +697,16 @@ namespace BlueprintScript
                 for (auto& Item : Group.Value)
                 {
                     auto& T = Item.Value;
+                    if (T.Complex)
+                    {
+                        auto Temp=MakeShared<BlueprintScript::Values::FPending>(T.P);
+                        if (!Temp->Parse(Inputs.FindRef(Item.Key),T.P->ContainerPtrToValuePtr<void>(T.Base))) return Reject();
+                        if (T.P->Identical(Temp->Data,T.P->ContainerPtrToValuePtr<void>(T.Object))) continue;
+                        if (!T.Writable || (T.Object==T.Base && !T.InheritedNode)) return Reject();
+                        T.Pending=Temp;
+                        Updates.Add(&T,0);
+                        continue;
+                    }
                     double V = Read(T.P,T.Container(T.Base));
                     if (auto Input = Inputs.FindRef(Item.Key))
                     {
@@ -553,6 +734,17 @@ namespace BlueprintScript
         {
             if (Before[I].Equals(After[I], ESearchCase::CaseSensitive)) continue;
             const auto* Field = Fields.Find(I);
+            if (Field && !Field->Property->IsA<FNumericProperty>() && !Field->Property->IsA<FBoolProperty>())
+            {
+                const auto& Rows=Plan->GetArrayField(TEXT("rows"));
+                const auto* Row=Rows.FindByPredicate([&](const auto& R){
+                    return R->AsObject()->GetStringField(TEXT("name"))==Field->Property->GetName();
+                });
+                auto Temp=MakeShared<Values::FPending>(Field->Property);
+                if (!Row || !Temp->Parse((*Row)->AsObject()->TryGetField(TEXT("value")))) return Reject();
+                ComplexEdits.Add(Temp);
+                continue;
+            }
             if (Field && After[I].Equals(Field->Unset, ESearchCase::CaseSensitive))
             {
                 Edits.Add(Field->Property,0);
@@ -581,7 +773,7 @@ namespace BlueprintScript
             if (Value == 0) After[I] = Field->Unset;
             Edits.Add(Field->Property, Value);
         }
-        if (!Edits.Num() && !Updates.Num()) return Export(Current);
+        if (!Edits.Num() && !Updates.Num() && !ComplexEdits.Num()) return Export(Current);
         if (bOverridesChanged)
         {
             const int32 Start = Before[0].StartsWith(TEXT("import ")) ? 1 : 0;
@@ -644,10 +836,12 @@ namespace BlueprintScript
         Defaults->Modify();
         Defaults->PreEditChange(static_cast<FProperty*>(nullptr));
         for (auto& Edit : Edits) Assign(Defaults, Edit.Key, Edit.Value);
+        for (const auto& Edit : ComplexEdits) Edit->Apply(Defaults);
         for (auto& Edit : Updates)
         {
             Edit.Key->Object->Modify();
-            Assign(Edit.Key->Container(Edit.Key->Object), Edit.Key->P, Edit.Value);
+            if (Edit.Key->Pending) Edit.Key->Pending->Apply(Edit.Key->Object);
+            else Assign(Edit.Key->Container(Edit.Key->Object), Edit.Key->P, Edit.Value);
         }
         // Preserve unrelated overrides, including properties outside the script schema.
         for (const auto& Pair : Touched)

@@ -63,7 +63,7 @@ namespace BlueprintScript
         Session.LoadedBlock = ManagedBlock(Doc.Text);
         Session.bReady = false;
         if (Session.LoadedBlock.IsEmpty()) return false;
-        if (!SyncActor(BP, Doc, EActorTransfer::Load)) return false;
+        if (!ImportActor(BP, Doc)) return false;
         Session.bReady = true;
         return true;
     }
@@ -561,7 +561,7 @@ namespace BlueprintScript
             return FReply::Handled();
         }
         if (!Session) return FReply::Handled();
-        if (SyncActor(*BP, *Document, EActorTransfer::Load))
+        if (ImportActor(*BP, *Document))
         {
             Session->Path = Document->Path;
             Session->LoadedBlock = Block;

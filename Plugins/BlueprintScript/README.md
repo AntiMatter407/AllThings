@@ -110,7 +110,7 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 
 先编译并保存父蓝图，再加载子类。父脚本导入以绑定路径为准，继承值来自已编译父类。旧单行覆盖仍可加载，无注释的紧凑覆盖块在蓝图保存或反向导出时展开。
 
-父蓝图添加的组件允许子类编辑时，可直接在子脚本中首次覆盖，例如设置继承组件的 `"bHiddenInGame": true`。保存脚本后，插件为子类创建独立模板。删除单个覆盖项会恢复对应的继承值。模板与父层一致时，插件移除本层覆盖记录。删除最后一个覆盖项后改回 `@BS.Blueprint()`。当前支持 int32、float、double 和 bool。
+父蓝图添加的组件允许子类编辑时，可直接在子脚本中首次覆盖，例如设置继承组件的 `"bHiddenInGame": true`。保存脚本后，插件为子类创建独立模板。删除单个覆盖项会恢复对应的继承值。模板与父层一致时，插件移除本层覆盖记录。删除最后一个覆盖项后改回 `@BS.Blueprint()`。
 
 首次生成使用 Tab 缩进。已有脚本允许手写排版。同值的 `0.30` 和 `0.3` 不触发格式化。
 
@@ -126,7 +126,7 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 UE 的 VarGuid 和上次名称映射只在蓝图内部使用。反向导出会移除旧版标记和 id。迁移旧文件前先预览，避免以错误方向覆盖尚未同步的编辑。
 
 - 简单改名时，同一批只有一个消失和一个新增变量，且类型、初值、编辑权限相同即可推断。多个候选或同时换型时写 `@BS.Property({ renameFrom: "Count" })`，下一次成功反向同步会移除提示。
-- 换型同时调整字面量。支持 `BS.int32`、`BS.float`、`number`（double）和 `boolean`。省略初值恢复类型默认值。
+- 换型同时调整字面量。支持 `BS.int32`、`BS.float`、`number`（double）、`boolean` 以及下文列出的复杂属性。省略初值恢复类型默认值。
 - 删除整组装饰器和声明可删除变量。删除需要插件已有该变量的同步记录。检测到当前蓝图或已加载子蓝图的变量引用时，拒绝删除和换型。未扫描所有外部资产引用。
 - 蓝图侧增删、改名和换型后保存蓝图，或离线导出，TS 按本类变量顺序更新。蓝图改名时同步修改本类直接的 `this.Count` 访问。动态属性、解构和其他文件的引用需另行检查。
 
@@ -156,3 +156,64 @@ Handle!: UE.SceneComponent;
 - **换型**　修改 UE 字段类型。换型保留节点身份和共同基类的可编辑非默认属性，例如相对位置。原类型独有的字段不迁移，换型前请备份。蓝图定义的组件还需提供生成类路径，例如 `@BS.Component({ attachTo: "Pivot", classPath: "/Game/Parts/BP_Grip.BP_Grip_C" })` 对应 `UE.BP_Grip_C`。类型需已存在，独立 TS 编译需有项目类型声明。
 - **继承**　C++ 默认子对象使用实际子对象名，父蓝图节点使用变量名。子类只声明本类新增组件，通过 attachTo 挂到祖先组件。已继承的根和节点不能在子类重新声明、删改结构或换型。可编辑的继承属性仍使用 Blueprint.overrides.components 保存本层标量差异。改变定义应在所属 C++ 类或声明蓝图进行。
 - **边界**　脚本的变量结构与组件结构分次修改。引用保护覆盖当前蓝图和已加载子蓝图，离线修改父组件请把依赖脚本放在同一批次。未加载资产、动态引用和跨文件手写代码不自动重构。组件变换等属性仍按现有属性转换范围处理，元数据和任意复杂类型不能从零重建。
+
+## Actor 成员与组件表
+
+以下类成员示例假定父类已有 Speed 和 Mesh。新旧组件写法分文件使用，旧脚本仍可读取。
+
+```ts
+@BS.Override() override Speed: BS.float = 0;
+@BS.Override() override Mesh = { RelativeLocation: { Z: -90 } };
+@BS.Property() Health: BS.int32 = 100;
+@BS.Component() Sensor = {
+    Type: UE.BoxComponent,
+    AttachTo: this.Mesh,
+    Socket: "Grip",
+    RelativeLocation: { X: 12 }
+};
+@BS.Field() protected hits = 0;
+@BS.Method() protected countHit(): void { this.hits++; }
+@BS.Function() Attack(): void { this.countHit(); }
+```
+
+根组件用 `@BS.RootComponent()` 和 Type，不写 AttachTo。蓝图组件可加 ClassPath 指定生成类路径。脚本专有 Field 和 Method 保留在 JS，组件表仅用于资产配置。Override 方法用于声明继承实现，运行时分发尚待 P5。下面的集中覆盖写法用于旧版兼容。
+
+## 复杂属性和继承
+
+父蓝图可以声明以下属性。
+
+```ts
+@BS.Property() OffsetValue: BS.Vector = { X: 10, Y: 25 };
+@BS.Property() Scores: BS.int32[] = [1, 2];
+@BS.Property() KeysValue: BS.Set<string> = ["a", "b"];
+@BS.Property() TableValue: BS.Map<BS.int32> = { left: 3 };
+@BS.Property() IconValue: BS.SoftObject = "/Engine/EngineResources/DefaultTexture.DefaultTexture";
+```
+
+子蓝图只写覆盖。下面的 X 固定为零，Y 和 Z 跟随父类。删除 Scores 后重新继承父数组。孙类按子类的有效值计算差异。
+
+```ts
+@BS.Blueprint({
+    overrides: {
+        properties: {
+            OffsetValue: {
+                X: 0
+            },
+            Scores: [],
+            TableValue: {},
+            IconValue: null
+        }
+    }
+})
+export default class BP_Child_Script extends BSParent {}
+```
+
+支持 `string`、`BS.Name`、`BS.SoftObject`（UObject 软引用）、`BS.Vector`、`BS.Rotator`、`BS.LinearColor`。结构体逐字段比较。单层数组和字符串键 Map 支持上述类型与基础标量。Set 支持 string、BS.Name、BS.int32，使用无重复项的数组表示。容器整体替换。自定义结构体、嵌套容器、强对象引用和任意枚举未接入。
+
+脚本导入时按父类优先更新已加载的派生蓝图。离线批量更新请将相关父子脚本放入同一输入目录，单文件操作只保存指定资产。旧脚本仍有对应 Unsupported 注释时请先从蓝图导出，防止旧脚本误删新支持的字段。
+
+## P4 隔离重建测试
+
+编译 AllThingsEditor 并安装插件的 TypeScript 依赖后，在项目根目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File Tools/TestBlueprintRoundTrip.ps1`。可用 `-Engine` 指定 UE 安装目录。测试在 Saved/RoundTrip 创建隔离工程，保留日志和样本。每次转换启动独立进程，三轮使用实际写入模式，核对目标文件字节和写入时间。
+
+新建或导入反射变化的蓝图在包内编辑器元数据中保存一份 TS 源码，包含手写实现与注释。恢复缺失脚本时按当前蓝图重新匹配声明。已有记录的蓝图也会保存仅源码变化。无记录的旧资产在无差异导入时保持原样，缺失脚本时只能恢复可反射的声明与占位函数。旧单行 overrides 会展开，混合换行会统一。测试覆盖当前多行格式，未验证任意业务图或运行时等价性。

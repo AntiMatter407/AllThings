@@ -95,14 +95,19 @@ function describe(file, removed, checker) {
         decorators, fields: [], methods: [], ...location(cls) };
     for (const member of cls.members) {
         const field = ts.isPropertyDeclaration(member);
-        const ds = annotations(member, field ? ["Property", "RootComponent", "Component", "Dispatcher"] :
-            ["Function", "Event", "Override", "Implement", "Bind", "Graph"]);
+        const ds = annotations(member, field ? ["Property", "RootComponent", "Component", "Dispatcher","Field","Override"] :
+            ["Function", "Event", "Override", "Implement", "Bind", "Graph","Method"]);
+        if (ds.some(d=>["Field","Method"].includes(d.kind))) {
+            if (ds.length!==1 || ds[0].args.length || member.modifiers.some(m=>m.kind===ts.SyntaxKind.StaticKeyword))
+                fail(member,"Expected script instance member");
+            continue;
+        }
         if (!ds.length) continue;
         const inherited = base?.getProperty(member.name?.getText());
         const override = ds.find(d => d.kind === "Override");
         if (override && !inherited) fail(member, "Override target missing");
         if (inherited && !override) fail(member, "Inherited member requires Override or Defaults");
-        if (override) {
+        if (override && !field) {
             const method = checker.getTypeAtLocation(member);
             const original = checker.getTypeOfSymbolAtLocation(inherited, member);
             const signature = t => t.getCallSignatures()[0];
@@ -129,15 +134,76 @@ function describe(file, removed, checker) {
     return asset;
 }
 
+// Read declaration-only component tables without evaluating their expressions.
+function componentTable(n) {
+    if (!ts.isObjectLiteralExpression(n.initializer)) fail(n,"Expected component table");
+    const result={props:Object.create(null)}, seen=new Set();
+    for (const p of n.initializer.properties) {
+        if (!ts.isPropertyAssignment(p) || ts.isComputedPropertyName(p.name)) fail(p,"Expected static component property");
+        const k=p.name.text, v=p.initializer;
+        if (seen.has(k)) fail(p,"Duplicate component option "+k);
+        seen.add(k);
+        if (k==="Type") {
+            if (!/^UE\.[\w$]+$/.test(v.getText())) fail(v,"Expected UE component type");
+            result.type=v.getText();
+        } else if (k==="AttachTo") {
+            if (!ts.isPropertyAccessExpression(v) || v.expression.kind!==ts.SyntaxKind.ThisKeyword) fail(v,"Expected this.Component");
+            result.attachTo=v.name.text;
+        } else if (k==="Socket" || k==="ClassPath") {
+            if (!ts.isStringLiteralLike(v) || !v.text) fail(v,"Expected string");
+            result[k==="Socket"?"socket":"classPath"]=v.text;
+        } else result.props[k]=literal(v);
+    }
+    if (!result.type) fail(n,"Missing component Type");
+    return result;
+}
+
+function view(text,fileName,records) {
+    const file=ts.createSourceFile(fileName,text,ts.ScriptTarget.Latest,true);
+    const edits=[];
+    for (const cls of file.statements.filter(ts.isClassDeclaration)) {
+        const base=cls.heritageClauses?.find(h=>h.token===ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression.getText();
+        for (const n of cls.members) {
+            if (!ts.isPropertyDeclaration(n) || !n.initializer) continue;
+            const kind=ts.getDecorators(n)?.map(d=>d.expression.expression?.getText()).find(k=>["BS.Component","BS.RootComponent","BS.Override"].includes(k));
+            if (!kind) continue;
+            let type, data;
+            if (kind==="BS.Override") {
+                if (!base) fail(n,"Missing parent");
+                type=n.type?.getText() ?? base+'['+JSON.stringify(n.name.getText())+']';
+                data={default:literal(n.initializer)};
+            } else {
+                const table=componentTable(n);
+                type=table.type;
+                data={table};
+            }
+            records.set(cls.name.text+"."+n.name.getText(),data);
+            const end=n.name.end;
+            const replacement="!: "+type+";";
+            edits.push([end,n.end,replacement+"\n".repeat((text.slice(end,n.end).match(/\n/g)||[]).length)]);
+        }
+    }
+    for (const [a,b,s] of edits.reverse()) text=text.slice(0,a)+s+text.slice(b);
+    return text;
+}
+
 function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")) {
     input = path.resolve(input);
     if (!input.endsWith(".ts") || input.endsWith(".d.ts")) throw Error("Expected a .ts source file");
-    const program = ts.createProgram([input, path.join(__dirname, "bs.d.ts"), path.resolve(typings)], {
+    const options = {
         target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, strict: true,
         experimentalDecorators: true, sourceMap: true, inlineSources: true,
         // Diagnostics are checked below before emit, except UE-initialized fields.
         types: [], outDir: output
-    });
+    };
+    const records=new Map(), compilerHost=ts.createCompilerHost(options);
+    const read=compilerHost.readFile;
+    compilerHost.readFile=name=>{
+        const text=read(name);
+        if (!text || name.endsWith(".d.ts") || !text.includes("@BS.")) return text;
+        return view(text,name,path.resolve(name)===input?records:new Map());
+    };
+    const program=ts.createProgram([input,path.join(__dirname,"bs.d.ts"),path.resolve(typings)],options,compilerHost);
     const errors = ts.getPreEmitDiagnostics(program).filter(d => {
         if (d.code !== 2564 || !d.file) return true;
         const n = ts.getTokenAtPosition(d.file,d.start).parent;
@@ -151,6 +217,7 @@ function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")
     const removed = new Set();
     const checker = program.getTypeChecker();
     const asset = describe(file, removed, checker);
+    for (const f of asset.fields) Object.assign(f,records.get(asset.name+"."+f.name));
     // TypeScript counts decorator arguments as value uses before custom transforms.
     // Drop imports referenced exclusively by erased metadata.
     const live = new Set();
@@ -163,7 +230,7 @@ function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")
     }
     collect(file);
     const version = { schema: 1, typescript: ts.version,
-        sha256: crypto.createHash("sha256").update(file.text).digest("hex") };
+        sha256: crypto.createHash("sha256").update(fs.readFileSync(input)).digest("hex") };
     const artifacts = new Map();
     const result = program.emit(file, (name, data) => artifacts.set(path.basename(name), data),
         undefined, false, { before: [context => {
@@ -201,7 +268,7 @@ function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")
     return asset;
 }
 
-module.exports = { compile, annotations, fieldSignature, literal, fail };
+module.exports = { compile, annotations, fieldSignature, literal, fail, componentTable };
 if (require.main === module) {
     try {
         const [, , input, typings] = process.argv;

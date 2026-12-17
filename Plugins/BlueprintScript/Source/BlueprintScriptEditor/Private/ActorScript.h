@@ -7,6 +7,10 @@ namespace BlueprintScript
     struct FScriptDocument;
     bool IsActorScript(const UBlueprint& Blueprint);
     FString ActorSource(const UBlueprint& Blueprint, const FString& Name);
+    bool ImportActor(UBlueprint& Blueprint, FScriptDocument& Document, const FString& Before, FString& After, bool& Changed,
+        TSet<UBlueprint*>* Propagated = nullptr);
+    bool RebuildSource(UBlueprint& Blueprint, const FString& Name, FString& Source, FText& Problem);
+    bool ImportActor(UBlueprint& Blueprint, FScriptDocument& Document);
     void RelocateSource(FString& Source, const UBlueprint& BP, const FString& Previous, const FString& Next);
     void PreviewReflection(const UBlueprint& Blueprint, FScriptDocument& Document);
     enum class EActorTransfer { Compare, Load, Export, PreviewExport };

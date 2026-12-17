@@ -2,6 +2,19 @@ const test = require("node:test");
 const { sync, declaration } = require("./variables.cjs");
 const assert = require("node:assert/strict");
 
+test("complex property literals, equality, and validation",()=>{
+    const current='@BS.Blueprint() class Test extends UE.Actor {\n'+
+        '@BS.Property() V: BS.Vector = {X:2};\n'+
+        '@BS.Property() Names: BS.Set<string> = ["a","b"];\n'+
+        '@BS.Property() Table: BS.Map<BS.int32> = {k:4};\n'+
+        '@BS.Property() Scores: BS.int32[] = [1,2];\n';
+    const desired=current.replace('X:2','Z:0, X:2').replace('"a","b"','"b","a"')+'}';
+    assert.equal(sync({current,desired}).source,desired);
+    assert.equal(sync({current,desired,load:true}).body,current);
+    for (const [a,b] of [['X:2','Bad:2'],['1,2','2.5'],['"b","a"','"b","b"'],['k:4','k:true']])
+        assert.throws(()=>declaration(desired.replace(a,b)),/Invalid default/);
+});
+
 test("offline creation reads native classes, components and relative parents", () => {
     const body = '@BS.Blueprint() class Test extends UE.Actor implements UE.Example {\n' +
         '@BS.RootComponent() Root!: UE.SceneComponent;\n' +
@@ -184,6 +197,49 @@ function fixture(t) {
 
 const header = 'import * as UE from "ue";\nimport { BS } from "blueprintscript";\n';
 const actor = body => header + '@BS.Blueprint()\nexport default class Ball extends UE.Actor {\n' + body + '\n}';
+
+test("fresh Blueprint source uses member overrides and tables",()=>{
+    const current='@BS.Blueprint({ overrides:{properties:{Speed:0},components:{Arm:{RelativeLocation:{Z:30}},Mesh:{bVisible:false}}}})\n'+
+        'export default class Test extends UE.Actor {\n@BS.Component({attachTo:"Mesh"}) Arm!: UE.BoxComponent;\n';
+    const desired=sync({current,desired:current+"}",fresh:true}).source;
+    assert.match(desired,/override Speed = 0/);
+    assert.match(desired,/override Mesh =/);
+    assert.match(desired,/AttachTo: this.Mesh/);
+    assert.doesNotMatch(desired,/overrides:/);
+    assert.equal(sync({current,desired}).source,desired);
+    assert.equal(sync({current,desired,load:true}).overrides,undefined);
+    assert.throws(()=>sync({current,desired:desired.replace("override Speed = 0;","override Speed = 0;\n@BS.Field() Arm = 0;"),load:true}),/duplicate|Duplicate/);
+});
+
+test("member tables retain script state and erase UE initializers",t=>{
+    const {build,read,write}=fixture(t);
+    const parent=actor(`@BS.Property() Speed: BS.int32 = 125;
+@BS.RootComponent() Root = {Type:UE.SceneComponent};
+@BS.Field() protected hits = 1;
+@BS.Method() protected hit():void { this.hits++; }`);
+    write("Base.ts",parent);
+    const child=header+'import Base from "./Base";\n'+`@BS.Blueprint()
+export default class Child extends Base {
+    @BS.Override() override Speed = 0;
+    @BS.Override() override Root = {RelativeLocation:{Z:30}};
+    @BS.Component() Arm = {Type:UE.BoxComponent, AttachTo:this.Root, Socket:"Grip"};
+    @BS.Field() private history: number[] = [];
+    @BS.Method() run():void { this.hit(); this.history.push(this.hits); this.Arm.SetHiddenInGame(true); }
+    @BS.Override() override ReceiveBeginPlay():void { super.ReceiveBeginPlay(); }
+}`;
+    build(child);
+    const js=read("Ball.js");
+    assert.match(js,/this.history = \[\]/);
+    assert.match(js,/this.hit\(\)/);
+    assert.doesNotMatch(js,/this\.(Speed|Root|Arm) =|__decorate/);
+    assert.deepEqual(JSON.parse(read("Ball.asset.json")).fields.map(f=>f.name),["Speed","Root","Arm"]);
+    assert.deepEqual(declaration(child).nodes.map(c=>c.attach),["Root"]);
+    const current='import BSParent from "./Base";\n@BS.Blueprint({ overrides: { properties:{Speed:0},components:{Root:{RelativeLocation:{Z:30}}} } })\nexport default class Child extends BSParent {\n@BS.Component({attachTo:"Root",socket:"Grip"}) Arm!: UE.BoxComponent;\n';
+    assert.equal(sync({current,desired:child}).source,child);
+    assert.equal(sync({current,desired:child,load:true}).overrides,undefined);
+    assert.match(sync({current:current.replace("Z:30","Z:40"),desired:child}).source,/Z:40/);
+    assert.throws(()=>declaration(child.replace("this.Root","makeRoot()")),/Expected this/);
+});
 
 test("showcase scripts emit asset declarations, native and parent bindings, and ordinary JS", t => {
     const {dir, read} = fixture(t);

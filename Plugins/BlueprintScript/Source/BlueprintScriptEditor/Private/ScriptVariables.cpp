@@ -1,4 +1,5 @@
 #include "ScriptVariables.h"
+#include "ScriptValues.h"
 #include "ScriptFunctions.h"
 #include "Engine/Blueprint.h"
 #include "Engine/SimpleConstructionScript.h"
@@ -25,7 +26,7 @@ namespace BlueprintScript
             FName OldName;
             FName Name;
             FEdGraphPinType Pin;
-            double Value;
+            Values::Json Value;
             bool Editable;
         };
 
@@ -53,7 +54,7 @@ namespace BlueprintScript
             return Map;
         }
         static bool Parse(UBlueprint* BP, const FString& Current, const FString& Desired, bool Load,
-            TSharedPtr<FJsonObject>& Result, FText& Problem)
+            TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh=false)
         {
             const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BlueprintScript"));
             if (!Plugin)
@@ -82,6 +83,15 @@ namespace BlueprintScript
             ON_SCOPE_EXIT { IFileManager::Get().Delete(*Input); IFileManager::Get().Delete(*Output); };
             auto Request = MakeShared<FJsonObject>();
             Request->SetStringField(TEXT("current"),Current);
+            Request->SetBoolField(TEXT("fresh"),Fresh);
+            if (BP && BP->ParentClass)
+            {
+                TArray<TSharedPtr<FJsonValue>> Members;
+                for (TFieldIterator<FProperty> It(BP->ParentClass); It; ++It)
+                    if (!Values::TypeOf(*It).IsEmpty())
+                        Members.Add(MakeShared<FJsonValueString>(TEXT("property:")+It->GetName()));
+                Request->SetArrayField(TEXT("componentNames"),Members);
+            }
             Request->SetStringField(TEXT("desired"),Desired);
             Request->SetBoolField(TEXT("load"),Load);
             if (BP) Request->SetObjectField(TEXT("ids"),Names(*BP,false));
@@ -115,10 +125,9 @@ namespace BlueprintScript
             return true;
         }
 
-        static bool Scalar(const FProperty* P)
+        static bool Supported(const FProperty* P)
         {
-            return P && (P->IsA<FIntProperty>() || P->IsA<FFloatProperty>() ||
-                P->IsA<FDoubleProperty>() || P->IsA<FBoolProperty>());
+            return !Values::TypeOf(P).IsEmpty();
         }
     }
 
@@ -133,9 +142,9 @@ namespace BlueprintScript
     }
 
     bool PlanSource(UBlueprint& BP, const FString& Current, const FString& Desired, bool Load,
-        TSharedPtr<FJsonObject>& Result, FText& Problem)
+        TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh)
     {
-        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem);
+        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem,Fresh);
     }
 
     bool ReadBlueprintDeclaration(const FString& Source, TSharedPtr<FJsonObject>& Result, FText& Problem)
@@ -176,15 +185,9 @@ namespace BlueprintScript
             if (Name.IsEmpty() || Name.Len() >= NAME_SIZE) return Fail(TEXT("Invalid property name"));
             auto& M = Members.AddDefaulted_GetRef();
             M.Name = FName(*Name);
-            M.Value = Obj->GetNumberField(TEXT("value"));
+            M.Value = Obj->TryGetField(TEXT("value"));
             M.Editable = Obj->GetBoolField(TEXT("editable"));
-            if (Type == TEXT("BS.int32")) M.Pin.PinCategory = K2::PC_Int;
-            else if (Type == TEXT("boolean")) M.Pin.PinCategory = K2::PC_Boolean;
-            else
-            {
-                M.Pin.PinCategory = K2::PC_Real;
-                M.Pin.PinSubCategory = Type == TEXT("BS.float") ? K2::PC_Float : K2::PC_Double;
-            }
+            if (!Values::Pin(Type,M.Pin)) return Fail(TEXT("Unsupported type: ")+Type);
             const int32 Index = Utils::FindNewVariableIndex(&BP,M.Name);
             if (!Id.IsEmpty())
             {
@@ -206,7 +209,7 @@ namespace BlueprintScript
             if (V)
             {
                 M.OldName = V->VarName;
-                if (!Scalar(BP.GeneratedClass->FindPropertyByName(M.OldName)) ||
+                if (!Supported(BP.GeneratedClass->FindPropertyByName(M.OldName)) ||
                     (V->VarType != M.Pin && Used(M.OldName)))
                     return Fail(TEXT("Unsupported or referenced property: ") + M.OldName.ToString());
                 if (M.OldName == M.Name && !M.OldName.ToString().Equals(Name,ESearchCase::CaseSensitive))
@@ -225,7 +228,7 @@ namespace BlueprintScript
         if (!Baseline.IsEmpty()) FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Baseline),Previous);
         for (const auto& V : BP.NewVariables)
         {
-            if (Ids.Contains(V.VarGuid) || !Scalar(BP.GeneratedClass->FindPropertyByName(V.VarName))) continue;
+            if (Ids.Contains(V.VarGuid) || !Supported(BP.GeneratedClass->FindPropertyByName(V.VarName))) continue;
             if (!MatchingBaseline || !Previous || !Previous->HasField(V.VarGuid.ToString(EGuidFormats::Digits)) || Used(V.VarName))
                 return Fail(TEXT("Stale script or referenced property, cannot delete: ") + V.VarName.ToString());
             Deleted.Add(V.VarName);
@@ -267,14 +270,13 @@ namespace BlueprintScript
         for (const auto& M : Members)
         {
             auto* P = BP.GeneratedClass->FindPropertyByName(M.Name);
-            if (!Scalar(P)) return Fail(TEXT("Missing compiled property: ") + M.Name.ToString());
-            if (auto* B = CastField<FBoolProperty>(P)) B->SetPropertyValue_InContainer(CDO,M.Value != 0);
+            if (!Supported(P)) return Fail(TEXT("Missing compiled property: ") + M.Name.ToString());
+            if (auto* B = CastField<FBoolProperty>(P)) B->SetPropertyValue_InContainer(CDO,M.Value->AsNumber() != 0);
             else
             {
-                auto* N = CastFieldChecked<FNumericProperty>(P);
-                void* Data = N->ContainerPtrToValuePtr<void>(CDO);
-                if (N->IsInteger()) N->SetIntPropertyValue(Data,int64(M.Value));
-                else N->SetFloatingPointPropertyValue(Data,M.Value);
+                Values::FPending Temp(P);
+                if (!Temp.Parse(M.Value)) return Fail(TEXT("Invalid property: ")+M.Name.ToString());
+                Temp.Apply(CDO);
             }
         }
         CDO->PostEditChange();

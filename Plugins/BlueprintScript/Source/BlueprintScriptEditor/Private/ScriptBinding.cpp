@@ -171,8 +171,12 @@ namespace BlueprintScript
         {
             if (!FChar::IsAlnum(Ch) && Ch != TEXT('_')) Ch = TEXT('_');
         }
-        const FString Source = IsActorScript(Blueprint) ? ActorSource(Blueprint, Name)
-            : FString::Printf(TEXT("export default class %s {\n}\n"), *Name);
+        FString Source;
+        if (IsActorScript(Blueprint))
+        {
+            if (!RebuildSource(Blueprint,Name,Source,Error)) return false;
+        }
+        else Source = FString::Printf(TEXT("export default class %s {\n}\n"), *Name);
         if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(File), true) ||
             !FFileHelper::SaveStringToFile(Source, *File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
                 &IFileManager::Get(), FILEWRITE_NoReplaceExisting))
