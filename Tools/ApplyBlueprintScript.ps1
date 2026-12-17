@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Asset')][ValidatePattern('^/Game/[\p{L}\p{N}_/]+$')][string]$Asset,
     [Parameter(Mandatory,ParameterSetName='Script',Position=0)][Alias('Path','Directory')][string]$Script,
+    [switch]$CreateMissing,
     [switch]$Apply,
     [string]$EngineRoot = 'F:\Unreal\UE_5.9'
 )
@@ -18,7 +19,8 @@ if ($Apply) {
 }
 $target = if ($Script) { "-Script=$((Resolve-Path -LiteralPath $Script).Path)" } else { "-Asset=$Asset" }
 $options = @($project, '-run=ApplyBlueprintScript', $target, '-unattended', '-nop4', '-nullrhi', '-nosound', '-culture=en')
-if ($Apply -and $Script) {
+if ($CreateMissing -or !$Script -or (Test-Path -LiteralPath $Script -PathType Leaf)) { $options += '-CreateMissing' }
+if ($Apply) {
     & $editor @options
     if ($LASTEXITCODE -ne 0) { throw "Preflight failed. No assets written." }
 }

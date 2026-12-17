@@ -1,0 +1,15 @@
+using UnrealBuildTool;
+
+public class BlueprintScriptEditor : ModuleRules
+{
+    public BlueprintScriptEditor(ReadOnlyTargetRules Target) : base(Target)
+    {
+        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        PrivateDependencyModuleNames.AddRange(new[]
+        {
+            "Core", "CoreUObject", "Engine", "Slate", "SlateCore",
+            "UnrealEd", "Kismet", "BlueprintGraph", "BlueprintScriptRuntime",
+            "AssetRegistry", "DeveloperSettings", "InputCore", "Json", "UMG", "RenderCore", "Projects"
+        });
+    }
+}

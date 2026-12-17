@@ -1,0 +1,6 @@
+{
+  "name": "blueprintscript-compiler",
+  "private": true,
+  "scripts": { "test": "node --test compiler.test.cjs", "compile": "node compiler.cjs" },
+  "dependencies": { "typescript": "5.9.3" }
+}

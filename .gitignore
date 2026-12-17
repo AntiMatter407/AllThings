@@ -1,8 +1,8 @@
 /Binaries/
 /DerivedDataCache/
 /Intermediate/
-/Plugins/ScriptBlueprint/Binaries/
-/Plugins/ScriptBlueprint/Intermediate/
+/Plugins/BlueprintScript/Binaries/
+/Plugins/BlueprintScript/Intermediate/
 /Plugins/Puerts/Binaries/
 /Plugins/Puerts/Intermediate/
 /Plugins/Puerts/Source/CSharpParamDefaultValueMetas/obj/

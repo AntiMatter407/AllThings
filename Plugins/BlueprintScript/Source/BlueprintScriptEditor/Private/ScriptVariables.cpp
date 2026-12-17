@@ -1,0 +1,256 @@
+#include "ScriptVariables.h"
+#include "Engine/Blueprint.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "Engine/SCS_Node.h"
+#include "EdGraphSchema_K2.h"
+#include "Interfaces/IPluginManager.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
+#include "Misc/FileHelper.h"
+#include "Misc/ScopeExit.h"
+#include "ScopedTransaction.h"
+#include "Serialization/JsonSerializer.h"
+#include "UObject/UnrealType.h"
+#include "UObject/UObjectIterator.h"
+#include "UObject/MetaData.h"
+
+namespace BlueprintScript
+{
+    namespace Variables
+    {
+        struct FMember
+        {
+            FGuid Id;
+            FName OldName;
+            FName Name;
+            FEdGraphPinType Pin;
+            double Value;
+            bool Editable;
+        };
+
+        static constexpr auto Key = TEXT("BlueprintScript.VariableNames");
+        static TSharedRef<FJsonObject> Names(const UBlueprint& BP, bool Reverse)
+        {
+            auto Map = MakeShared<FJsonObject>();
+            for (const auto& Var : BP.NewVariables)
+            {
+                const FString Id = Var.VarGuid.ToString(EGuidFormats::Digits);
+                const FString Name = Var.VarName.ToString();
+                Map->SetStringField(Reverse ? Id : Name, Reverse ? Name : Id);
+            }
+            for (auto* Owner = &BP; Owner && Owner->ParentClass; Owner = Cast<UBlueprint>(Owner->ParentClass->ClassGeneratedBy))
+            {
+                if (!Owner->SimpleConstructionScript) continue;
+                for (auto* Node : Owner->SimpleConstructionScript->GetAllNodes())
+                {
+                    if (!Node) continue;
+                    const FString Id = Node->VariableGuid.ToString(EGuidFormats::Digits);
+                    const FString Name = Node->GetVariableName().ToString();
+                    Map->SetStringField(Reverse ? Id : Name, Reverse ? Name : Id);
+                }
+            }
+            return Map;
+        }
+        static bool Parse(UBlueprint* BP, const FString& Current, const FString& Desired, bool Load,
+            TSharedPtr<FJsonObject>& Result, FText& Problem)
+        {
+            const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BlueprintScript"));
+            if (!Plugin) return false;
+            const FString Tool = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Tools/TypeScript/variables.cjs"));
+            const FString Dir = FPaths::ConvertRelativePathToFull(FPaths::ProjectIntermediateDir() / TEXT("BlueprintScript"));
+            IFileManager::Get().MakeDirectory(*Dir,true);
+            const FString Input = Dir / (FGuid::NewGuid().ToString() + TEXT(".json"));
+            const FString Output = Input + TEXT(".out");
+            ON_SCOPE_EXIT { IFileManager::Get().Delete(*Input); IFileManager::Get().Delete(*Output); };
+            auto Request = MakeShared<FJsonObject>();
+            Request->SetStringField(TEXT("current"),Current);
+            Request->SetStringField(TEXT("desired"),Desired);
+            Request->SetBoolField(TEXT("load"),Load);
+            if (BP) Request->SetObjectField(TEXT("ids"),Names(*BP,false));
+            else Request->SetBoolField(TEXT("declaration"),true);
+            const FString Last = BP ? BP->GetOutermost()->GetMetaData().GetValue(BP,Key) : FString();
+            TSharedPtr<FJsonObject> Previous;
+            if (!Last.IsEmpty() && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Last),Previous))
+                Request->SetObjectField(TEXT("previous"),Previous);
+            FString Data, Error;
+            FJsonSerializer::Serialize(Request,TJsonWriterFactory<>::Create(&Data));
+            if (!FFileHelper::SaveStringToFile(Data,*Input,FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
+            int32 Code = -1;
+            const FString Args = FString::Printf(TEXT("\"%s\" \"%s\" \"%s\""),*Tool,*Input,*Output);
+            if (!FPlatformProcess::ExecProcess(TEXT("node"),*Args,&Code,nullptr,&Error) || Code != 0 ||
+                !FFileHelper::LoadFileToString(Data,*Output) ||
+                !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Data),Result))
+            {
+                Problem = FText::FromString(Error.IsEmpty() ? TEXT("Check Node.js and BlueprintScript/Tools/TypeScript (npm ci).") : Error);
+                return false;
+            }
+            return true;
+        }
+
+        static bool Scalar(const FProperty* P)
+        {
+            return P && (P->IsA<FIntProperty>() || P->IsA<FFloatProperty>() ||
+                P->IsA<FDoubleProperty>() || P->IsA<FBoolProperty>());
+        }
+    }
+
+    void RememberVariables(UBlueprint& BP, bool InitializeOnly)
+    {
+        auto& Metadata = BP.GetOutermost()->GetMetaData();
+        if (InitializeOnly && !Metadata.GetValue(&BP,Variables::Key).IsEmpty()) return;
+        FString Data;
+        FJsonSerializer::Serialize(Variables::Names(BP,true),TJsonWriterFactory<>::Create(&Data));
+        if (Metadata.GetValue(&BP,Variables::Key) != Data)
+            Metadata.SetValue(&BP,Variables::Key,*Data);
+    }
+
+    bool PlanSource(UBlueprint& BP, const FString& Current, const FString& Desired, bool Load,
+        TSharedPtr<FJsonObject>& Result, FText& Problem)
+    {
+        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem);
+    }
+
+    bool ReadBlueprintDeclaration(const FString& Source, TSharedPtr<FJsonObject>& Result, FText& Problem)
+    {
+        return Variables::Parse(nullptr,FString(),Source,true,Result,Problem);
+    }
+
+    bool ApplyScriptVariables(UBlueprint& BP, const TArray<TSharedPtr<FJsonValue>>& Rows,
+        bool MatchingBaseline, FText& Problem)
+    {
+        using namespace Variables;
+        using Utils = FBlueprintEditorUtils;
+        using K2 = UEdGraphSchema_K2;
+        auto Fail = [&](const FString& Reason)
+        {
+            Problem = FText::FromString(Reason);
+            return false;
+        };
+        TArray<FMember> Members;
+        TSet<FName> Names;
+        TSet<FGuid> Ids;
+        TArray<UBlueprint*> Children;
+        for (TObjectIterator<UBlueprint> It; It; ++It)
+            if (*It != &BP && It->ParentClass && It->ParentClass->IsChildOf(BP.GeneratedClass))
+                Children.Add(*It);
+        auto Used = [&](FName Name)
+        {
+            if (Utils::IsVariableUsed(&BP,Name)) return true;
+            for (auto* Child : Children) if (Utils::IsVariableUsed(Child,Name)) return true;
+            return false;
+        };
+        for (const auto& Row : Rows)
+        {
+            const auto Obj = Row->AsObject();
+            const FString Name = Obj->GetStringField(TEXT("name"));
+            const FString Type = Obj->GetStringField(TEXT("type"));
+            const FString Id = Obj->GetStringField(TEXT("id"));
+            if (Name.IsEmpty() || Name.Len() >= NAME_SIZE) return Fail(TEXT("Invalid property name"));
+            auto& M = Members.AddDefaulted_GetRef();
+            M.Name = FName(*Name);
+            M.Value = Obj->GetNumberField(TEXT("value"));
+            M.Editable = Obj->GetBoolField(TEXT("editable"));
+            if (Type == TEXT("BS.int32")) M.Pin.PinCategory = K2::PC_Int;
+            else if (Type == TEXT("boolean")) M.Pin.PinCategory = K2::PC_Boolean;
+            else
+            {
+                M.Pin.PinCategory = K2::PC_Real;
+                M.Pin.PinSubCategory = Type == TEXT("BS.float") ? K2::PC_Float : K2::PC_Double;
+            }
+            const int32 Index = Utils::FindNewVariableIndex(&BP,M.Name);
+            if (!Id.IsEmpty())
+            {
+                if (!FGuid::ParseExact(Id,EGuidFormats::Digits,M.Id) || !M.Id.IsValid()) return Fail(TEXT("Invalid id: ") + Name);
+            }
+            else if (Index != INDEX_NONE) M.Id = BP.NewVariables[Index].VarGuid;
+            else
+            {
+                uint64 Seed = 0;
+                do { M.Id = FGuid::NewDeterministicGuid(BP.GetPathName() + TEXT(":") + Name,Seed++); }
+                while (BP.NewVariables.ContainsByPredicate([&](const auto& Var){ return Var.VarGuid == M.Id; }));
+            }
+            if (M.Name.IsNone() || Names.Contains(M.Name) || Ids.Contains(M.Id) ||
+                (Index != INDEX_NONE && BP.NewVariables[Index].VarGuid != M.Id))
+                return Fail(TEXT("Property name/id collision: ") + Name);
+            Names.Add(M.Name);
+            Ids.Add(M.Id);
+            const auto* V = BP.NewVariables.FindByPredicate([&](const auto& Var){ return Var.VarGuid == M.Id; });
+            if (V)
+            {
+                M.OldName = V->VarName;
+                if (!Scalar(BP.GeneratedClass->FindPropertyByName(M.OldName)) ||
+                    (V->VarType != M.Pin && Used(M.OldName)))
+                    return Fail(TEXT("Unsupported or referenced property: ") + M.OldName.ToString());
+                if (M.OldName == M.Name && !M.OldName.ToString().Equals(Name,ESearchCase::CaseSensitive))
+                    return Fail(TEXT("Case-only rename: ") + Name);
+            }
+            if (M.OldName != M.Name)
+            {
+                if (Utils::FindUniqueKismetName(&BP,Name) != M.Name) return Fail(TEXT("Name already used: ") + Name);
+                for (auto* Child : Children)
+                    if (Utils::FindNewVariableIndex(Child,M.Name) != INDEX_NONE) return Fail(TEXT("Child property conflict: ") + Name);
+            }
+        }
+        TArray<FName> Deleted;
+        const FString Baseline = BP.GetOutermost()->GetMetaData().GetValue(&BP,Variables::Key);
+        TSharedPtr<FJsonObject> Previous;
+        if (!Baseline.IsEmpty()) FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Baseline),Previous);
+        for (const auto& V : BP.NewVariables)
+        {
+            if (Ids.Contains(V.VarGuid) || !Scalar(BP.GeneratedClass->FindPropertyByName(V.VarName))) continue;
+            if (!MatchingBaseline || !Previous || !Previous->HasField(V.VarGuid.ToString(EGuidFormats::Digits)) || Used(V.VarName))
+                return Fail(TEXT("Stale script or referenced property, cannot delete: ") + V.VarName.ToString());
+            Deleted.Add(V.VarName);
+        }
+        // All schema and reference checks precede mutation. Reacquire fields after reinstancing.
+        const FScopedTransaction Transaction(NSLOCTEXT("BlueprintScript","Variables","Sync Blueprint variables"));
+        BP.Modify();
+        for (const auto& M : Members)
+        {
+            if (M.OldName.IsNone())
+            {
+                if (!Utils::AddMemberVariable(&BP,M.Name,M.Pin)) return Fail(TEXT("Cannot add ") + M.Name.ToString());
+            }
+            else if (M.OldName != M.Name) Utils::RenameMemberVariable(&BP,M.OldName,M.Name);
+            const int32 Index = Utils::FindNewVariableIndex(&BP,M.Name);
+            if (Index == INDEX_NONE) return Fail(TEXT("Missing property: ") + M.Name.ToString());
+            if (BP.NewVariables[Index].VarType != M.Pin) Utils::ChangeMemberVariableType(&BP,M.Name,M.Pin);
+            auto& Var = BP.NewVariables[Index];
+            if (Var.VarType != M.Pin) return Fail(TEXT("Cannot change type: ") + M.Name.ToString());
+            Var.VarGuid = M.Id;
+            if (M.Editable) Var.PropertyFlags &= ~CPF_DisableEditOnInstance;
+            else Var.PropertyFlags |= CPF_DisableEditOnInstance;
+        }
+        if (Deleted.Num()) Utils::BulkRemoveMemberVariables(&BP,Deleted);
+        // Keep unsupported members in their own slots.
+        int32 Slot = 0;
+        for (const auto& M : Members)
+        {
+            while (BP.NewVariables.IsValidIndex(Slot) && !Ids.Contains(BP.NewVariables[Slot].VarGuid)) ++Slot;
+            if (!BP.NewVariables.IsValidIndex(Slot)) return Fail(TEXT("Invalid member order"));
+            BP.NewVariables.Swap(Slot++,Utils::FindNewVariableIndex(&BP,M.Name));
+        }
+        Utils::MarkBlueprintAsStructurallyModified(&BP);
+        FKismetEditorUtilities::CompileBlueprint(&BP);
+        if (!BP.GeneratedClass || (BP.Status != BS_UpToDate && BP.Status != BS_UpToDateWithWarnings))
+            return Fail(TEXT("Blueprint compilation failed"));
+        UObject* CDO = BP.GeneratedClass->GetDefaultObject();
+        CDO->Modify();
+        for (const auto& M : Members)
+        {
+            auto* P = BP.GeneratedClass->FindPropertyByName(M.Name);
+            if (!Scalar(P)) return Fail(TEXT("Missing compiled property: ") + M.Name.ToString());
+            if (auto* B = CastField<FBoolProperty>(P)) B->SetPropertyValue_InContainer(CDO,M.Value != 0);
+            else
+            {
+                auto* N = CastFieldChecked<FNumericProperty>(P);
+                void* Data = N->ContainerPtrToValuePtr<void>(CDO);
+                if (N->IsInteger()) N->SetIntPropertyValue(Data,int64(M.Value));
+                else N->SetFloatingPointPropertyValue(Data,M.Value);
+            }
+        }
+        CDO->PostEditChange();
+        BP.MarkPackageDirty();
+        return true;
+    }
+}

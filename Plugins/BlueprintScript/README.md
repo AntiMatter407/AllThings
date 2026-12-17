@@ -1,0 +1,116 @@
+# BlueprintScript 的普通 Actor 和 Object 蓝图同步
+
+## P3 单文件编译
+
+在项目根目录执行以下命令。首次安装或锁文件变更后执行 npm ci。
+
+```powershell
+Set-Location Plugins/BlueprintScript/Tools/TypeScript
+npm ci --ignore-scripts
+npm test
+node compiler.cjs ../../../../Scripts/BlueprintScriptTests/BP_P1_Script.ts
+```
+
+第二个参数可传项目 UE 类型声明文件，替换内置的最小示例声明。按方案使用名为 BS 的导入，接口装饰器参数使用有值声明的接口类。编译器只发射入口文件，依赖模块需另行编译。成功后打印 Intermediate/BlueprintScript 下的缓存目录，包含 .asset.json、.bindings.json、CommonJS .js 和 .js.map。失败返回非零状态，诊断失败时旧缓存仍在，调用方须检查退出码。此命令不写蓝图，也不会触发 PIE。
+
+## 蓝图编辑
+
+打开、运行和打包均以蓝图资产为准。脚本面板显示磁盘脚本的内存副本，打开资产时不自动应用脚本。脚本名称后的 `*` 表示内存副本有未保存修改。工具栏的加载会重新读取磁盘脚本到内存并应用到内存蓝图；保存脚本会写回 TS 并同步内存蓝图；保存蓝图会以当前蓝图状态局部更新对应的反射声明。
+
+项目设置 → Plugins → BlueprintScript 使用 `ScriptRoot`、`ScriptSuffix` 和 `bAutoCreateScripts`。本项目根目录为 `Scripts`，后缀填 `Script`，分隔符由插件添加。`/Game/Character/BP_Pawn` 只查找 `Scripts/Character/BP_Pawn_Script.ts`，界面显示 `Character.BP_Pawn_Script`。
+
+关闭自动生成后，仍可在工具栏或脚本页按需创建。改根目录或后缀后按新配置查找，切回来即可恢复。复制有脚本的蓝图会复制脚本，无脚本的副本仍可独立使用。移动或改名时已有目标文件不覆盖。删除蓝图保留脚本。
+
+## 离线导出（磁盘蓝图 → TS）
+
+编译 AllThingsEditor 后，在项目根目录运行。默认仅预览，追加 `-Apply` 会先预检再写入。可用 `-EngineRoot` 指定引擎目录。
+
+```powershell
+.\Tools\ExportBlueprintScript.ps1 -Asset /Game/BlueprintScriptTests/BP_P1
+.\Tools\ExportBlueprintScript.ps1 -Asset .\Content\BlueprintScriptTests\BP_P1.uasset -Apply
+.\Tools\ExportBlueprintScript.ps1 -Directory /Game/BlueprintScriptTests
+.\Tools\ExportBlueprintScript.ps1 -Directory .\Content\BlueprintScriptTests -CreateMissing -Apply
+```
+
+单个目标允许创建缺失脚本。目录递归处理普通蓝图，默认只更新已有脚本，`-CreateMissing` 才补建。按当前根目录和后缀定位。按 AST 定位手写声明，无法安全匹配时报告冲突。仅覆盖现有 Actor/Object 导出器支持的字段，不反编译事件图。
+
+已有文件变更前备份至 `Saved/BlueprintScript/Backups/<批次>/`。批量写入逐个完成，失败时已写文件不会自动回滚。导出不会保存蓝图，也不会读取编辑器未保存的修改。
+
+## 离线导入（TS → 磁盘蓝图）
+
+先编译 AllThingsEditor，再关闭目标工程编辑器。在工程根目录的 PowerShell 中运行以下命令。省略 `-Apply` 只预览。可通过 `-EngineRoot` 指定 UE 安装目录。
+
+```powershell
+.\Tools\ApplyBlueprintScript.ps1 -Script .\Scripts\BlueprintScriptTests\BP_P1_Script.ts
+.\Tools\ApplyBlueprintScript.ps1 -Script .\Scripts\BlueprintScriptTests\BP_P1_Script.ts -Apply
+.\Tools\ApplyBlueprintScript.ps1 -Directory .\Scripts\Character -Apply
+.\Tools\ApplyBlueprintScript.ps1 -Directory .\Scripts\Character -CreateMissing -Apply
+.\Tools\ApplyBlueprintScript.ps1 -Asset /Game/BlueprintScriptTests/BP_P1 -Apply
+```
+
+单文件或单个 `-Asset` 目标默认允许补建，目录需显式添加 `-CreateMissing` 才允许创建蓝图，否则遇到缺失目标时停止。该选项也会更新已有目标。没有 `-Apply` 只预览，日志中 CREATE 表示计划创建，CREATED 表示已写盘。
+
+按项目根目录和后缀反推包名。例如 `Scripts/Character/BP_Pawn_Script.ts` 对应 `/Game/Character/BP_Pawn`，文件路径决定资产名。目录递归扫描 .ts，忽略 .d.ts。补建模式跳过不符合绑定规则的辅助文件。需要 Node.js 与插件 TypeScript 依赖。
+
+创建支持普通蓝图、已加载的原生父类和接口、相对默认导入的父脚本、本地组件及标量字段与覆盖。父脚本必须已绑定现存蓝图，或与子脚本在同一批次。组件按挂接依赖排序，组件蓝图类型需先编译。找不到父类、循环继承、接口或组件不受支持时拒绝写入。普通 TS 方法保留在脚本中，不能据此重建蓝图事件图。缺失 TS 时从蓝图只能恢复已支持的反射数据，无法恢复丢失的手写方法与注释。
+
+写入前使用独立 UnrealEditor-Cmd 进程预检，再按父类优先的顺序保存。原资产备份在 Saved/BlueprintScript/Backups。写入阶段中途失败不会撤销已保存的资产。
+
+## 编辑器内操作
+
+- **保存脚本** 将内存脚本写回磁盘，并将受支持的内容应用到内存蓝图；蓝图进入未保存状态，磁盘蓝图不修改。
+- **加载** 工具栏的加载从磁盘读取脚本到内存副本，并将受支持的属性应用到当前蓝图；丢弃未保存的脚本修改前会提示确认。脚本窗口不重复放置加载按钮。
+- **保存蓝图** 保存蓝图后局部修改内存和磁盘脚本中的对应声明，保留手写代码。自动保存和烹饪不触发写回。若脚本内存副本有未保存修改或磁盘已变化，会保留脚本并提示冲突。
+
+脚本使用一个 `@BS.Blueprint()` 类，按 `@BS.Property()` 定位本地变量，允许变量与方法交错。无需生成区域标记、GUID 或摘要。
+
+源码视图默认展开一级。点击行号旁的箭头可折叠或展开多行代码块。工具栏的单个按钮在当前存在折叠代码时显示“全展开”，全部展开后显示“全折叠”。折叠保留原始行号，保存时写入完整源码。要替换跨越折叠标记的文本，请先展开相关代码块。
+
+勾选“仅脚本内容”可筛选本文件声明的反射方法。Ctrl+F 聚焦搜索框，↑ 和 ↓ 循环切换结果，也可使用 Shift+F3 和 F3。源码视图搜索隐藏行时自动展开命中的代码块。生成的组件声明按蓝图组件树从父到子排列，变量按蓝图声明顺序排列，省略继承清单和默认值。
+
+本类变量取类型默认值时只保留声明，例如 `Speed!: BS.int32;`。若父类 Speed 为 300，子类设为 0，则子类保留 `@BS.Blueprint({ overrides: {"properties":{"Speed":0}} })`。删除最后一个覆盖项后改回 `@BS.Blueprint()`。当前覆盖数据使用单行 JSON，键名需要双引号。删除项会重置对应属性，请保留其余覆盖。
+
+先编译并保存父蓝图，再加载子类。父脚本导入以绑定路径为准，继承值来自已编译父类。组件差异使用 `components` 下的组件名分组。旧版结构不兼容时需要先备份并迁移。
+
+父蓝图添加的组件允许子类编辑时，可直接在子脚本中首次覆盖。例如父类 Pivot 默认在游戏中可见，子类可以写 `@BS.Blueprint({ overrides: {"components":{"Pivot":{"bHiddenInGame":true}}} })`。保存脚本后，插件为子类创建独立模板。删除单个覆盖项会恢复对应的继承值。模板与父层一致时，插件移除本层覆盖记录。当前支持 int32、float、double 和 bool。
+
+首次生成使用 Tab 缩进。已有脚本允许手写排版。同值的 `0.30` 和 `0.3` 不触发格式化。
+
+## 本类变量的双向修改
+
+结构编辑需要 PATH 中的 Node.js 和插件 Tools/TypeScript 下用 npm ci 安装的依赖。直接在类内声明字段即可。
+
+```ts
+	@BS.Property()
+	Count: BS.float = 0.3;
+```
+
+UE 的 VarGuid 和上次名称映射只在蓝图内部使用。反向导出会移除旧版标记和 id。迁移旧文件前先预览，避免以错误方向覆盖尚未同步的编辑。
+
+- 简单改名时，同一批只有一个消失和一个新增变量，且类型、初值、编辑权限相同即可推断。多个候选或同时换型时写 `@BS.Property({ renameFrom: "Count" })`，下一次成功反向同步会移除提示。
+- 换型同时调整字面量。支持 `BS.int32`、`BS.float`、`number`（double）和 `boolean`。省略初值恢复类型默认值。
+- 删除整组装饰器和声明可删除变量。删除需要插件已有该变量的同步记录。检测到当前蓝图或已加载子蓝图的变量引用时，拒绝删除和换型。未扫描所有外部资产引用。
+- 蓝图侧增删、改名和换型后保存蓝图，或离线导出，TS 按本类变量顺序更新。蓝图改名时同步修改本类直接的 `this.Count` 访问。动态属性、解构和其他文件的引用需另行检查。
+
+结构修改与继承覆盖变更分次提交。暂不支持仅大小写改名、同批交换两个变量名或从脚本增删函数。
+
+## P4 组件双向编辑
+
+本类创建的组件用字段声明，脚本只记录本层新增的节点。可在脚本或蓝图中增删、改名、换型和修改挂接。示例中的 Pivot 是本类根节点。
+
+```ts
+@BS.RootComponent()
+Pivot!: UE.SceneComponent;
+
+@BS.Component({ attachTo: "Pivot" })
+Mesh!: UE.StaticMeshComponent;
+
+@BS.Component({ attachTo: "Mesh", socket: "Grip" })
+Handle!: UE.SceneComponent;
+```
+
+- **新增与删除**　场景组件指定一个本类根或挂接目标。非场景组件用 `@BS.Component()`，无需挂接。删除声明前先处理其子节点和引用。脚本与蓝图的先后书写顺序可以不同，组件不能形成环。
+- **改名**　单个同类型节点改名可自动识别。多处变化或改名同时换型时在目标装饰器上加 `renameFrom: "旧名"`。同步使用蓝图内部 GUID，脚本不保存 ID。反向写回时更新本类直接的 this 引用和 attachTo，保留其余源码。
+- **换型**　修改 UE 字段类型。换型保留节点身份和共同基类的可编辑非默认属性，例如相对位置。原类型独有的字段不迁移，换型前请备份。蓝图定义的组件还需提供生成类路径，例如 `@BS.Component({ attachTo: "Pivot", classPath: "/Game/Parts/BP_Grip.BP_Grip_C" })` 对应 `UE.BP_Grip_C`。类型需已存在，独立 TS 编译需有项目类型声明。
+- **继承**　C++ 默认子对象使用实际子对象名，父蓝图节点使用变量名。子类只声明本类新增组件，通过 attachTo 挂到祖先组件。已继承的根和节点不能在子类重新声明、删改结构或换型。可编辑的继承属性仍使用 Blueprint.overrides.components 保存本层标量差异。改变定义应在所属 C++ 类或声明蓝图进行。
+- **边界**　脚本的变量结构与组件结构分次修改。引用保护覆盖当前蓝图和已加载子蓝图，离线修改父组件请把依赖脚本放在同一批次。未加载资产、动态引用和跨文件手写代码不自动重构。组件变换等属性仍按现有属性转换范围处理，元数据和任意复杂类型不能从零重建。

@@ -1,0 +1,207 @@
+const ts = require("typescript");
+const path = require("node:path");
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+
+function location(node) {
+    const file = node.getSourceFile();
+    const pos = file.getLineAndCharacterOfPosition(node.getStart());
+    return { line: pos.line + 1, column: pos.character + 1 };
+}
+
+function fail(node, message) {
+    const { line, column } = location(node);
+    throw Error(node.getSourceFile().fileName + "(" + line + "," + column + "): " + message);
+}
+
+// Only read literal data. Never import the input or evaluate expressions.
+function literal(n) {
+    if (ts.isStringLiteralLike(n)) return n.text;
+    if (ts.isNumericLiteral(n)) return Number(n.text);
+    if (n.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (n.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (n.kind === ts.SyntaxKind.NullKeyword) return null;
+    if (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.MinusToken &&
+        ts.isNumericLiteral(n.operand)) return -Number(n.operand.text);
+    if (ts.isArrayLiteralExpression(n)) return n.elements.map(literal);
+    if (ts.isObjectLiteralExpression(n)) return Object.fromEntries(n.properties.map(p => {
+        if (!ts.isPropertyAssignment(p) || ts.isComputedPropertyName(p.name)) fail(p, "Expected static property");
+        return [p.name.text, literal(p.initializer)];
+    }));
+    fail(n, "Expected static literal");
+}
+
+function argument(n, kind, index) {
+    if (index === 0 && ["Defaults", "ComponentDefaults", "Override"].includes(kind)) {
+        if (kind === "ComponentDefaults" && n.getText() === "BS.Self") return { source: "Self" };
+        if (ts.isCallExpression(n) && /^BS\.(Native|Parent)$/.test(n.expression.getText()) &&
+            n.arguments.length === 1 && /^[\w$.]+$/.test(n.arguments[0].getText())) {
+            return { source: n.expression.name.text, type: n.arguments[0].getText() };
+        }
+        fail(n, "Expected declaring owner");
+    }
+    if (!index && ["Implement", "Bind"].includes(kind) && /^[\w$.]+$/.test(n.getText()))
+        return { symbol: n.getText() };
+    return literal(n);
+}
+
+function annotations(node, allowed) {
+    return (ts.getDecorators(node) || []).map(d => {
+        const call = d.expression;
+        const match = ts.isCallExpression(call) && /^BS\.(\w+)$/.exec(call.expression.getText());
+        if (!match || !allowed.includes(match[1])) fail(d, "Unsupported decorator");
+        const kind = match[1];
+        return { kind, args: call.arguments.map((a, i) => argument(a, kind, i)), ...location(d) };
+    });
+}
+
+function fieldSignature(n) {
+    if (!ts.isIdentifier(n.name) || !n.type || n.dotDotDotToken || n.questionToken)
+        fail(n, "Expected named member with explicit type");
+    const type = n.type.getText();
+    if (["any", "unknown"].includes(type)) fail(n, "Missing reflection type");
+    const result = { name: n.name.text, type, ...location(n) };
+    if (n.initializer) {
+        const value = literal(n.initializer);
+        if (type === "BS.int32" && (!Number.isInteger(value) || value < -2147483648 || value > 2147483647))
+            fail(n.initializer, "Invalid int32 default");
+        result.default = value;
+    }
+    return result;
+}
+
+function describe(file, removed, checker) {
+    const classes = file.statements.filter(n => ts.isClassDeclaration(n) &&
+        n.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword));
+    const cls = classes[0];
+    if (classes.length !== 1 || !cls.name) fail(file, "Expected one named default class");
+    const decorators = annotations(cls, ["Blueprint", "Defaults", "ComponentDefaults"]);
+    if (decorators.filter(d => d.kind === "Blueprint").length !== 1) fail(cls, "Expected one @BS.Blueprint()");
+    const heritage = token => cls.heritageClauses?.find(c => c.token === token)?.types.map(t => t.getText()) || [];
+    const parent = heritage(ts.SyntaxKind.ExtendsKeyword)[0];
+    if (!parent) fail(cls, "Missing parent class");
+    const base = checker.getTypeAtLocation(cls).getBaseTypes()[0];
+    const asset = { name: cls.name.text, parent, interfaces: heritage(ts.SyntaxKind.ImplementsKeyword),
+        decorators, fields: [], methods: [], ...location(cls) };
+    for (const member of cls.members) {
+        const field = ts.isPropertyDeclaration(member);
+        const ds = annotations(member, field ? ["Property", "RootComponent", "Component", "Dispatcher"] :
+            ["Function", "Event", "Override", "Implement", "Bind", "Graph"]);
+        if (!ds.length) continue;
+        const inherited = base?.getProperty(member.name?.getText());
+        const override = ds.find(d => d.kind === "Override");
+        if (override && !inherited) fail(member, "Override target missing");
+        if (inherited && !override) fail(member, "Inherited member requires Override or Defaults");
+        if (override) {
+            const method = checker.getTypeAtLocation(member);
+            const original = checker.getTypeOfSymbolAtLocation(inherited, member);
+            const signature = t => t.getCallSignatures()[0];
+            if (!signature(original) || signature(original).parameters.length !== signature(method)?.parameters.length ||
+                !checker.isTypeAssignableTo(original, method) || !checker.isTypeAssignableTo(method, original))
+                fail(member, "Override signature mismatch");
+        }
+        if (member.modifiers.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) fail(member, "Expected instance member");
+        if (field) {
+            if (ds.length !== 1) fail(member, "Conflicting field decorators");
+            asset.fields.push({ ...fieldSignature(member), ...ds[0] });
+            removed.add(member);
+            continue;
+        }
+        if (!ts.isMethodDeclaration(member) || !member.body) fail(member, "Expected method body");
+        const primary = ds.filter(d => d.kind !== "Graph");
+        const graph = ds.find(d => d.kind === "Graph");
+        if (primary.length !== 1 || ds.length > 2 || (graph &&
+            (primary[0].kind === "Bind" || !graph.args[0].description.trim())))
+            fail(member, "Graph requires a reflected method and nonempty description");
+        asset.methods.push({ ...fieldSignature(member), ...primary[0],
+            parameters: member.parameters.map(fieldSignature), graph: graph?.args[0] });
+    }
+    return asset;
+}
+
+function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")) {
+    input = path.resolve(input);
+    if (!input.endsWith(".ts") || input.endsWith(".d.ts")) throw Error("Expected a .ts source file");
+    const program = ts.createProgram([input, path.join(__dirname, "bs.d.ts"), path.resolve(typings)], {
+        target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, strict: true,
+        experimentalDecorators: true, sourceMap: true, inlineSources: true,
+        // Diagnostics are checked below before emit, except UE-initialized fields.
+        types: [], outDir: output
+    });
+    const errors = ts.getPreEmitDiagnostics(program).filter(d => {
+        if (d.code !== 2564 || !d.file) return true;
+        const n = ts.getTokenAtPosition(d.file,d.start).parent;
+        return !ts.isPropertyDeclaration(n) || !ts.getDecorators(n)?.some(dec =>
+            ts.isCallExpression(dec.expression) && /^BS\.(Property|Component|RootComponent)$/.test(dec.expression.expression.getText()));
+    });
+    const host = { getCurrentDirectory: ts.sys.getCurrentDirectory, getCanonicalFileName: s => s,
+        getNewLine: () => ts.sys.newLine };
+    if (errors.length) throw Error(ts.formatDiagnostics(errors, host));
+    const file = program.getSourceFile(input);
+    const removed = new Set();
+    const checker = program.getTypeChecker();
+    const asset = describe(file, removed, checker);
+    // TypeScript counts decorator arguments as value uses before custom transforms.
+    // Drop imports referenced exclusively by erased metadata.
+    const live = new Set();
+    function collect(n) {
+        if (removed.has(n) || ts.isDecorator(n) || ts.isImportDeclaration(n) ||
+            (ts.isHeritageClause(n) && n.token === ts.SyntaxKind.ImplementsKeyword) ||
+            (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+        if (ts.isIdentifier(n)) live.add(checker.getSymbolAtLocation(n));
+        ts.forEachChild(n, collect);
+    }
+    collect(file);
+    const version = { schema: 1, typescript: ts.version,
+        sha256: crypto.createHash("sha256").update(file.text).digest("hex") };
+    const artifacts = new Map();
+    const result = program.emit(file, (name, data) => artifacts.set(path.basename(name), data),
+        undefined, false, { before: [context => {
+            function visit(n) {
+                if (removed.has(n)) return undefined;
+                if (ts.isDecorator(n) && /^@BS\./.test(n.getText())) return undefined;
+                if (ts.isImportDeclaration(n) && n.importClause) {
+                    if (n.moduleSpecifier.text === "blueprintscript") return undefined;
+                    const clause = n.importClause;
+                    const used = id => id && live.has(checker.getSymbolAtLocation(id));
+                    const name = used(clause.name) ? clause.name : undefined;
+                    let bindings = clause.namedBindings;
+                    if (bindings && ts.isNamedImports(bindings)) {
+                        const keep = bindings.elements.filter(e => used(e.name));
+                        bindings = keep.length ? ts.factory.updateNamedImports(bindings, keep) : undefined;
+                    } else if (bindings && !used(bindings.name)) bindings = undefined;
+                    if (!name && !bindings) return undefined;
+                    return ts.factory.updateImportDeclaration(n, n.modifiers,
+                        ts.factory.updateImportClause(clause, clause.isTypeOnly, name, bindings),
+                        n.moduleSpecifier, n.attributes);
+                }
+                if (ts.isPropertyAccessExpression(n) && n.expression.getText() === "BS")
+                    fail(n, "BS metadata cannot be used at runtime");
+                return ts.visitEachChild(n, visit, context);
+            }
+            return root => ts.visitNode(root, visit);
+        }] });
+    if (result.emitSkipped) throw Error(ts.formatDiagnostics(result.diagnostics, host));
+    const stem = path.basename(input, ".ts");
+    const bindings = { ...version, className: asset.name, module: stem, methods: asset.methods };
+    for (const [suffix, data] of [["asset", { ...version, ...asset }], ["bindings", bindings]])
+        artifacts.set(stem + "." + suffix + ".json", JSON.stringify(data, null, 2) + "\n");
+    fs.mkdirSync(output, { recursive: true });
+    for (const [name, data] of artifacts) fs.writeFileSync(path.join(output, name), data);
+    return asset;
+}
+
+module.exports = { compile, annotations, fieldSignature, fail };
+if (require.main === module) {
+    try {
+        const [, , input, typings] = process.argv;
+        if (!input) throw Error("Usage: node compiler.cjs <input.ts> [ue.d.ts]");
+        const output = path.resolve(__dirname, "../../../../Intermediate/BlueprintScript", path.basename(input, ".ts")
+            + "-" + crypto.createHash("sha256").update(path.resolve(input)).digest("hex").slice(0, 12));
+        compile(input, output, typings);
+        console.log(output);
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 1;
+    }
+}
