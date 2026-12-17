@@ -199,26 +199,24 @@ bool FScriptBindingTest::RunTest(const FString&)
     TestTrue(TEXT("Restore local"), Doc.Save() && SyncActor(*BP,Doc) && Speed->GetPropertyValue_InContainer(CDO) == 300);
     auto* Template = CastChecked<USceneComponent>(Pivot->ComponentTemplate);
     Template->SetHiddenInGame(true);
-    TestTrue(TEXT("Export component change"), SyncActor(*BP,Doc) && Doc.Text.Contains(TEXT("\"bHiddenInGame\":true")));
-    Doc.Text.ReplaceInline(TEXT("\"bHiddenInGame\":true"), TEXT("\"bHiddenInGame\":false"));
-    TestTrue(TEXT("Reset component change"), Doc.Save() && SyncActor(*BP,Doc) &&
+    TestTrue(TEXT("Export component change"), SyncActor(*BP,Doc) &&
+        Doc.Text.Contains(TEXT("\n\toverrides: {")) && Doc.Text.Contains(TEXT("\n\t\t\"components\": {")) &&
+        Doc.Text.Contains(TEXT("\n\t\t\t\"Pivot\": {\n\t\t\t\t\"bHiddenInGame\": true")));
+    Doc.Text.ReplaceInline(TEXT(" = 300;"), TEXT(" = 310;"));
+    Doc.Text.ReplaceInline(TEXT("\"bHiddenInGame\": true"), TEXT("\"bHiddenInGame\": false"));
+    TestTrue(TEXT("Apply local default and reset component in one edit"), Doc.Save() && SyncActor(*BP,Doc) &&
+        Speed->GetPropertyValue_InContainer(CDO) == 310 &&
         !Template->bHiddenInGame && !Doc.Text.Contains(TEXT("\"bHiddenInGame\"")));
+    Doc.Text.ReplaceInline(TEXT(" = 310;"), TEXT(" = 300;"));
+    if (!Doc.Save() || !SyncActor(*BP,Doc)) return false;
     auto* Child = FKismetEditorUtilities::CreateBlueprint(BP->GeneratedClass, CreatePackage(*(TEXT("/Game/")+Name+TEXT("_Child"))),
         *(Name + TEXT("_Child")), BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
     if (!TestNotNull(TEXT("Child Blueprint"),Child)) return false;
     auto* ChildDefaults = Child->GeneratedClass->GetDefaultObject();
     TestEqual(TEXT("Inherited Speed"), Speed->GetPropertyValue_InContainer(ChildDefaults), 300);
-    Speed->SetPropertyValue_InContainer(ChildDefaults,0);
-    const FString ChildSource = ActorSource(*Child,FPaths::GetBaseFilename(Manual));
-    TestTrue(TEXT("Import parent script"),ChildSource.Contains(TEXT("import BSParent from \"./Character/")) &&
-        ChildSource.Contains(TEXT("extends BSParent")) && !ChildSource.Contains(TEXT("BallMesh!:")));
-    TestTrue(TEXT("Explicit child zero"),ChildSource.Contains(TEXT("\"Speed\":0")));
-    if (!FFileHelper::SaveStringToFile(ChildSource,*ManualFile) || BoundPath(*Child)!=Manual) return false;
-    FScriptDocument ChildDoc;
-    ChildDoc.Open(Manual);
-    ChildDoc.Text.ReplaceInline(TEXT("@BS.Blueprint({ overrides: {\"properties\":{\"Speed\":0}} })"), TEXT("@BS.Blueprint()"));
-    TestTrue(TEXT("Reset to parent"),ChildDoc.Save() && SyncActor(*Child,ChildDoc) &&
-        Speed->GetPropertyValue_InContainer(ChildDefaults) == 300 && Speed->GetPropertyValue_InContainer(CDO) == 300);
+    auto* ActorLife = FindFProperty<FFloatProperty>(AActor::StaticClass(),TEXT("InitialLifeSpan"));
+    if (!TestNotNull(TEXT("Inherited C++ property"),ActorLife)) return false;
+    ActorLife->SetPropertyValue_InContainer(ChildDefaults,12.5f);
     auto* Sibling = FKismetEditorUtilities::CreateBlueprint(BP->GeneratedClass, GetTransientPackage(),
         *(Name + TEXT("_Sibling")), BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
     if (!Sibling) return false;
@@ -226,17 +224,40 @@ bool FScriptBindingTest::RunTest(const FString&)
     {
         return CastChecked<USceneComponent>(Pivot->GetActualComponentTemplate(CastChecked<UBlueprintGeneratedClass>(Asset->GeneratedClass)));
     };
+    Speed->SetPropertyValue_InContainer(ChildDefaults,0);
+    const FString ChildSource = ActorSource(*Child,FPaths::GetBaseFilename(Manual));
+    TestTrue(TEXT("Import parent script"),ChildSource.Contains(TEXT("import BSParent from \"./Character/")) &&
+        ChildSource.Contains(TEXT("extends BSParent")) && !ChildSource.Contains(TEXT("BallMesh!:")));
+    TestTrue(TEXT("Each inherited property override has its own line"),
+        ChildSource.Contains(TEXT("\n\t\t\t\"InitialLifeSpan\": 12.5")) &&
+        ChildSource.Contains(TEXT("\n\t\t\t\"Speed\": 0")));
+    if (!FFileHelper::SaveStringToFile(ChildSource,*ManualFile) || BoundPath(*Child)!=Manual) return false;
+    FScriptDocument ChildDoc;
+    ChildDoc.Open(Manual);
+    auto ResetBlueprintDecorator = [](FString& Source)
+    {
+        const int32 Start = Source.Find(TEXT("@BS.Blueprint("),ESearchCase::CaseSensitive);
+        if (Start == INDEX_NONE) return false;
+        const int32 Close = Source.Find(TEXT("\n})"),ESearchCase::CaseSensitive,ESearchDir::FromStart,Start);
+        if (Close == INDEX_NONE) return false;
+        Source = Source.Left(Start)+TEXT("@BS.Blueprint()")+Source.Mid(Close+3);
+        return true;
+    };
+    if (!TestTrue(TEXT("Find formatted override block"),ResetBlueprintDecorator(ChildDoc.Text))) return false;
+    TestTrue(TEXT("Reset to parent"),ChildDoc.Save() && SyncActor(*Child,ChildDoc) &&
+        ActorLife->GetPropertyValue_InContainer(ChildDefaults) == ActorLife->GetPropertyValue_InContainer(CDO) &&
+        Speed->GetPropertyValue_InContainer(ChildDefaults) == 300 && Speed->GetPropertyValue_InContainer(CDO) == 300);
     ChildDoc.Text.ReplaceInline(TEXT("@BS.Blueprint()"),
-        TEXT("@BS.Blueprint({ overrides: {\"components\":{\"Pivot\":{\"bHiddenInGame\":true,\"bVisible\":false}}} })"));
+        TEXT("@BS.Blueprint({\n\toverrides: {\n\t\t\"components\": {\n\t\t\t\"Pivot\": {\n\t\t\t\t\"bHiddenInGame\": true,\n\t\t\t\t\"bVisible\": false\n\t\t\t}\n\t\t}\n\t}\n})"));
     if (!TestTrue(TEXT("First child component override"), ChildDoc.Save() && SyncActor(*Child,ChildDoc))) return false;
     TestTrue(TEXT("Private template"), Effective(Child) != Template && Effective(Child)->bHiddenInGame &&
         !Effective(Child)->IsVisible() && !Template->bHiddenInGame && Effective(Sibling) == Template);
     FKismetEditorUtilities::CompileBlueprint(Child);
     TestTrue(TEXT("Override survives compile"), Effective(Child)->bHiddenInGame);
-    ChildDoc.Text.ReplaceInline(TEXT("\"bHiddenInGame\":true"), TEXT("\"bHiddenInGame\":false"));
+    ChildDoc.Text.ReplaceInline(TEXT("\"bHiddenInGame\": true"), TEXT("\"bHiddenInGame\": false"));
     TestTrue(TEXT("Partial reset keeps other field"), ChildDoc.Save() && SyncActor(*Child,ChildDoc) &&
         !Effective(Child)->bHiddenInGame && !Effective(Child)->IsVisible());
-    ChildDoc.Text.ReplaceInline(TEXT("\"bVisible\":false"), TEXT("\"bVisible\":true"));
+    ChildDoc.Text.ReplaceInline(TEXT("\"bVisible\": false"), TEXT("\"bVisible\": true"));
     TestTrue(TEXT("Last reset restores inherited template"), ChildDoc.Save() && SyncActor(*Child,ChildDoc) &&
         Effective(Child) == Template && Effective(Sibling) == Template);
     Speed->SetPropertyValue_InContainer(CDO, 400);

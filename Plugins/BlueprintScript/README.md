@@ -30,6 +30,27 @@ node compiler.cjs ../../../../Scripts/BlueprintScriptTests/BP_P1_Script.ts
 
 第二个参数可传项目 UE 类型声明文件，替换内置的最小示例声明。按方案使用名为 BS 的导入，接口装饰器参数使用有值声明的接口类。编译器只发射入口文件，依赖模块需另行编译。成功后打印 Intermediate/BlueprintScript 下的缓存目录，包含 .asset.json、.bindings.json、CommonJS .js 和 .js.map。失败返回非零状态，诊断失败时旧缓存仍在，调用方须检查退出码。此命令不写蓝图，也不会触发 PIE。
 
+## 脚本示例
+
+在 UE 内容浏览器的 `BlueprintScriptExamples` 文件夹打开这对父子蓝图，再切到 **Script** 页查看各自绑定的脚本。
+
+| 蓝图 | 脚本示例 |
+|---|---|
+| [BP_ActorFeatureShowcase](../../Content/BlueprintScriptExamples/BP_ActorFeatureShowcase.uasset) | `DistanceForSteps` 和 `SetMeshHidden` 演示有返回值和无返回值的蓝图函数。`this.Speed`、`this.Mesh` 和 `this.clampSteps()` 演示本类引用；组件树为 `Root → Mesh → Marker`，`Marker` 的挂接项指定 `Grip`。`ReceiveBeginPlay` 演示 C++ 事件覆写，`ProbeInteract` 和 `interactWith` 演示接口实现与引用。[父脚本](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts) |
+| [BP_ActorFeatureChild](../../Content/BlueprintScriptExamples/BP_ActorFeatureChild.uasset) | 覆盖 C++ 的 `InitialLifeSpan`、父蓝图的 `Speed` 和两个继承组件的默认值。`ChildAnchor` 挂到父蓝图的 `Mesh`，`previewStep` 引用本类组件、继承组件、变量和父类函数。子类覆写父类自定义事件 `OnProbeReset` 并调用父实现。[子脚本](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts) |
+
+从项目根目录执行以下命令可以编译这两个脚本。
+
+```powershell
+Set-Location Plugins/BlueprintScript/Tools/TypeScript
+foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -Filter '*_Script.ts') {
+    node compiler.cjs $script.FullName
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed for $($script.Name)" }
+}
+```
+
+资产包含函数签名、接口图和示例事件节点。UE 自动从完整 TS 重建这些事件节点，以及将蓝图函数或事件调用分发到 TS 函数体，仍属于后续阶段。当前已有 UFunction 的 UE 运行时分发见手动注册的探针。[ActorProbe.js](Tests/P1/ActorProbe.js)
+
 ## 蓝图编辑
 
 打开、运行和打包均以蓝图资产为准。脚本面板显示磁盘脚本的内存副本，打开资产时不自动应用脚本。脚本名称后的 `*` 表示内存副本有未保存修改。工具栏的加载会重新读取磁盘脚本到内存并应用到内存蓝图；保存脚本会写回 TS 并同步内存蓝图；保存蓝图会以当前蓝图状态局部更新对应的反射声明。
@@ -69,7 +90,7 @@ node compiler.cjs ../../../../Scripts/BlueprintScriptTests/BP_P1_Script.ts
 
 按项目根目录和后缀反推包名。例如 `Scripts/Character/BP_Pawn_Script.ts` 对应 `/Game/Character/BP_Pawn`，文件路径决定资产名。目录递归扫描 .ts，忽略 .d.ts。补建模式跳过不符合绑定规则的辅助文件。需要 Node.js 与插件 TypeScript 依赖。
 
-创建支持普通蓝图、已加载的原生父类和接口、相对默认导入的父脚本、本地组件及标量字段与覆盖。父脚本必须已绑定现存蓝图，或与子脚本在同一批次。组件按挂接依赖排序，组件蓝图类型需先编译。找不到父类、循环继承、接口或组件不受支持时拒绝写入。普通 TS 方法保留在脚本中，不能据此重建蓝图事件图。缺失 TS 时从蓝图只能恢复已支持的反射数据，无法恢复丢失的手写方法与注释。
+创建支持普通蓝图、已加载的原生父类和接口、相对默认导入的父脚本、本地组件、标量字段与覆盖，以及 `@BS.Function()` 函数图签名。父脚本必须已绑定现存蓝图，或与子脚本在同一批次。组件按挂接依赖排序，组件蓝图类型需先编译。找不到父类、循环继承、接口或组件不受支持时拒绝写入。普通 TS 方法保留在脚本中，不能据此重建蓝图事件图。缺失 TS 时从蓝图只能恢复已支持的反射数据，无法恢复丢失的手写方法与注释。
 
 写入前使用独立 UnrealEditor-Cmd 进程预检，再按父类优先的顺序保存。原资产备份在 Saved/BlueprintScript/Backups。写入阶段中途失败不会撤销已保存的资产。
 
@@ -85,11 +106,11 @@ node compiler.cjs ../../../../Scripts/BlueprintScriptTests/BP_P1_Script.ts
 
 勾选“仅脚本内容”可筛选本文件声明的反射方法。Ctrl+F 聚焦搜索框，↑ 和 ↓ 循环切换结果，也可使用 Shift+F3 和 F3。源码视图搜索隐藏行时自动展开命中的代码块。生成的组件声明按蓝图组件树从父到子排列，变量按蓝图声明顺序排列，省略继承清单和默认值。
 
-本类变量取类型默认值时只保留声明，例如 `Speed!: BS.int32;`。若父类 Speed 为 300，子类设为 0，则子类保留 `@BS.Blueprint({ overrides: {"properties":{"Speed":0}} })`。删除最后一个覆盖项后改回 `@BS.Blueprint()`。当前覆盖数据使用单行 JSON，键名需要双引号。删除项会重置对应属性，请保留其余覆盖。
+本类变量取类型默认值时只保留声明，例如 `Speed!: BS.int32;`。继承变量的差异逐项写入 `overrides.properties`。如果父类的 `Speed` 为 160，子类设为 0，子类脚本会明确记录 `"Speed": 0`。组件差异写入 `overrides.components` 下对应组件。相对位置、旋转和缩放在组件内分组，每个变化轴各占一行。[完整覆盖示例](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts)
 
-先编译并保存父蓝图，再加载子类。父脚本导入以绑定路径为准，继承值来自已编译父类。组件差异使用 `components` 下的组件名分组。旧版结构不兼容时需要先备份并迁移。
+先编译并保存父蓝图，再加载子类。父脚本导入以绑定路径为准，继承值来自已编译父类。旧单行覆盖仍可加载，无注释的紧凑覆盖块在蓝图保存或反向导出时展开。
 
-父蓝图添加的组件允许子类编辑时，可直接在子脚本中首次覆盖。例如父类 Pivot 默认在游戏中可见，子类可以写 `@BS.Blueprint({ overrides: {"components":{"Pivot":{"bHiddenInGame":true}}} })`。保存脚本后，插件为子类创建独立模板。删除单个覆盖项会恢复对应的继承值。模板与父层一致时，插件移除本层覆盖记录。当前支持 int32、float、double 和 bool。
+父蓝图添加的组件允许子类编辑时，可直接在子脚本中首次覆盖，例如设置继承组件的 `"bHiddenInGame": true`。保存脚本后，插件为子类创建独立模板。删除单个覆盖项会恢复对应的继承值。模板与父层一致时，插件移除本层覆盖记录。删除最后一个覆盖项后改回 `@BS.Blueprint()`。当前支持 int32、float、double 和 bool。
 
 首次生成使用 Tab 缩进。已有脚本允许手写排版。同值的 `0.30` 和 `0.3` 不触发格式化。
 
@@ -109,7 +130,11 @@ UE 的 VarGuid 和上次名称映射只在蓝图内部使用。反向导出会�
 - 删除整组装饰器和声明可删除变量。删除需要插件已有该变量的同步记录。检测到当前蓝图或已加载子蓝图的变量引用时，拒绝删除和换型。未扫描所有外部资产引用。
 - 蓝图侧增删、改名和换型后保存蓝图，或离线导出，TS 按本类变量顺序更新。蓝图改名时同步修改本类直接的 `this.Count` 访问。动态属性、解构和其他文件的引用需另行检查。
 
-结构修改与继承覆盖变更分次提交。暂不支持仅大小写改名、同批交换两个变量名或从脚本增删函数。
+结构修改与继承覆盖变更分次同步。变量改名暂不支持仅大小写改名或同批交换两个变量名。
+
+## P4 蓝图函数图
+
+用 `@BS.Function({ category: "Movement" })` 声明函数图。参数和返回值需要显式类型，支持 `BS.int32`、`BS.float`、`number` 和 `boolean`，返回值也可以是 `void`。脚本可新增、删除和改名已托管的函数图。改名时可以在装饰器上填写 `renameFrom: "旧名"`。同步签名和图身份后，TS 函数体由编译器保留在 JS 中，UE 的自动运行时调用由 P5 接入。[函数示例](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts)
 
 ## P4 组件双向编辑
 

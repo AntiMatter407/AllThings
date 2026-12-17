@@ -18,7 +18,7 @@ declare module "blueprintscript" {
 		function RootComponent(options?: ComponentOptions): PropertyDecorator;
 		function Component(options?: ComponentOptions & { attachTo?: string, socket?: string }): PropertyDecorator;
 		function Dispatcher(): PropertyDecorator;
-		function Function(options?: Options): MethodDecorator;
+		function Function(options?: Options & { renameFrom?: string }): MethodDecorator;
 		function Event(options?: Options): MethodDecorator;
 		function Override(owner: Owner): MethodDecorator;
 		function Implement(type: unknown): MethodDecorator;

@@ -1,11 +1,11 @@
 #include "ActorScript.h"
 #include "ScriptVariables.h"
+#include "ScriptFunctions.h"
 #include "ScriptComponents.h"
 #include <charconv>
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/InheritableComponentHandler.h"
 #include "Serialization/JsonSerializer.h"
-#include "Policies/CondensedJsonPrintPolicy.h"
 #include <cstdlib>
 #include "ScriptDocument.h"
 #include "ScriptLanguage.h"
@@ -144,8 +144,30 @@ namespace BlueprintScript
             if (Components->Values.Num()) Overrides->SetObjectField(TEXT("components"),Components);
             if (!Overrides->Values.Num()) return TEXT("@BS.Blueprint()");
             FString Json;
-            FJsonSerializer::Serialize(Overrides,TJsonWriterFactory<TCHAR,TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json));
-            return TEXT("@BS.Blueprint({ overrides: ") + Json + TEXT(" })");
+            FJsonSerializer::Serialize(Overrides,
+                TJsonWriterFactory<TCHAR,TPrettyJsonPrintPolicy<TCHAR>>::Create(&Json));
+            TArray<FString> JsonLines;
+            Json.ParseIntoArrayLines(JsonLines,false);
+            FString Result = TEXT("@BS.Blueprint({\n\toverrides: {");
+            for (int32 Index=1; Index<JsonLines.Num(); ++Index)
+            {
+                Result += TEXT("\n\t") + JsonLines[Index];
+                if (JsonLines[Index].EndsWith(TEXT(":")) && JsonLines.IsValidIndex(Index+1) &&
+                    JsonLines[Index+1].TrimStartAndEnd() == TEXT("{"))
+                {
+                    Result += TEXT(" {");
+                    ++Index;
+                }
+            }
+            return Result + TEXT("\n})");
+        }
+
+        static int32 BlueprintDecoratorLineCount(const TArray<FString>& Lines,int32 Start)
+        {
+            if (Lines[Start] == TEXT("@BS.Blueprint()")) return 1;
+            for (int32 Index=Start+1; Index<Lines.Num(); ++Index)
+                if (Lines[Index] == TEXT("})")) return Index-Start+1;
+            return 0;
         }
 
         static FString Describe(const UBlueprint& BP, const FString& Name, TMap<int32, FFieldLine>& Fields)
@@ -153,7 +175,7 @@ namespace BlueprintScript
             TArray<FString> Lines;
             auto Targets = Collect(BP);
             const FString Metadata = Decorator(Targets, {});
-            Lines.Add(Metadata);
+            Metadata.ParseIntoArrayLines(Lines,false);
             FString ParentType = TEXT("UE.") + BP.ParentClass->GetName();
             if (auto* ParentBP = Cast<UBlueprint>(BP.ParentClass->ClassGeneratedBy))
             {
@@ -354,7 +376,8 @@ namespace BlueprintScript
         const FString Current = Describe(BP,Name,Fields);
         const bool Pending = !Doc.RenameInput.IsEmpty() && Doc.RenameInput.Equals(Doc.Text,ESearchCase::CaseSensitive);
         const FString& InputSource = Pending ? Doc.RenameOutput : Doc.Text;
-        if (Current.Equals(Doc.SyncedBody,ESearchCase::CaseSensitive) &&
+        if ((Direction == EActorTransfer::Load || Direction == EActorTransfer::Compare) &&
+            Current.Equals(Doc.SyncedBody,ESearchCase::CaseSensitive) &&
             Doc.Text.Equals(Doc.SyncedSource,ESearchCase::CaseSensitive)) return true;
         auto Export = [&](const FString& Body)
         {
@@ -368,6 +391,7 @@ namespace BlueprintScript
                 Doc.RenameInput.Reset();
                 Doc.RenameOutput.Reset();
                 RememberVariables(BP);
+                RememberFunctions(BP,nullptr,nullptr,false,true);
             }
             return true;
         };
@@ -378,6 +402,7 @@ namespace BlueprintScript
             TSharedPtr<FJsonObject> Check;
             if (!PlanSource(BP,Doc.SyncedBody,Doc.Text,true,Check,Doc.Problem) ||
                 Check->GetBoolField(TEXT("structure")) || Check->GetBoolField(TEXT("graphChanged")) ||
+                Check->HasField(TEXT("overrides")) ||
                 !Check->GetStringField(TEXT("body")).Equals(Doc.SyncedBody,ESearchCase::CaseSensitive)) return Reject();
             return Export(Current);
         }
@@ -399,6 +424,26 @@ namespace BlueprintScript
             if (!SyncActor(BP,Doc,EActorTransfer::Load)) return false;
             return Direction!=EActorTransfer::Compare || SyncActor(BP,Doc,EActorTransfer::Export);
         }
+        if (Plan->GetBoolField(TEXT("functionChanges")))
+        {
+            const auto& FunctionRows = Plan->GetArrayField(TEXT("functions"));
+            const auto& RemovedFunctions = Plan->GetArrayField(TEXT("removedFunctions"));
+            if (!ApplyScriptFunctions(BP,FunctionRows,RemovedFunctions,
+                Doc.SyncedBody.IsEmpty() || Doc.SyncedBody.Equals(Current,ESearchCase::CaseSensitive),Doc.Problem)) return false;
+            TMap<int32,FFieldLine> NewFields;
+            const FString Next = Describe(BP,Name,NewFields);
+            TSharedPtr<FJsonObject> Check;
+            const FString Normalized = Plan->GetStringField(TEXT("normalized"));
+            if (!PlanSource(BP,Next,Normalized,true,Check,Doc.Problem) ||
+                Check->GetBoolField(TEXT("functionChanges")) || Check->GetBoolField(TEXT("graphChanged")))
+                return Reject();
+            Doc.RenameInput = Doc.Text;
+            Doc.RenameOutput = Normalized;
+            RememberVariables(BP);
+            RememberFunctions(BP,&FunctionRows,&RemovedFunctions);
+            if (!SyncActor(BP,Doc,EActorTransfer::Load)) return false;
+            return Direction!=EActorTransfer::Compare || SyncActor(BP,Doc,EActorTransfer::Export);
+        }
         if (Plan->GetBoolField(TEXT("structure")))
         {
             if (!ApplyScriptVariables(BP,Plan->GetArrayField(TEXT("rows")),
@@ -406,10 +451,12 @@ namespace BlueprintScript
             TMap<int32,FFieldLine> NewFields;
             Doc.SyncedBody = Describe(BP,Name,NewFields);
             RememberVariables(BP);
+            RememberFunctions(BP);
             return Direction == EActorTransfer::Load || Export(Doc.SyncedBody);
         }
         const FString Old = Plan->GetStringField(TEXT("body"));
-        if (Current.Equals(Old,ESearchCase::CaseSensitive))
+        const bool bOverridesChanged = Plan->HasField(TEXT("overrides"));
+        if (!bOverridesChanged && Current.Equals(Old,ESearchCase::CaseSensitive))
         {
             Doc.SyncedBody = Current;
             const FString Normalized = Plan->GetStringField(TEXT("normalized"));
@@ -420,26 +467,24 @@ namespace BlueprintScript
             }
             else if (!Pending && !Doc.Text.Contains(TEXT("renameFrom"))) Doc.SyncedSource = Doc.Text;
             RememberVariables(BP);
+            const auto& FunctionRows = Plan->GetArrayField(TEXT("functions"));
+            const auto& RemovedFunctions = Plan->GetArrayField(TEXT("removedFunctions"));
+            RememberFunctions(BP,&FunctionRows,&RemovedFunctions);
             return true;
         }
         TArray<FString> Before, After;
         Current.ParseIntoArray(Before,TEXT("\n"),false);
         Old.ParseIntoArray(After,TEXT("\n"),false);
-        if (Before.Num() != After.Num()) return Reject();
+        if (Before.IsEmpty() || Before.Num() != After.Num()) return Reject();
         TMap<FProperty*, double> Edits;
         auto Targets = Collect(BP);
         FUpdates Updates;
-        const int32 DecoratorLine = Before[0].StartsWith(TEXT("import ")) ? 1 : 0;
-        if (DecoratorLine && !Before[0].Equals(After[0], ESearchCase::CaseSensitive)) return Reject();
-        if (!Before[DecoratorLine].Equals(After[DecoratorLine], ESearchCase::CaseSensitive))
+        if (bOverridesChanged)
         {
-            FString Json = After[DecoratorLine];
-            if (Json == TEXT("@BS.Blueprint()")) Json = TEXT("{}");
-            else if (!Json.RemoveFromStart(TEXT("@BS.Blueprint({ overrides: ")) || !Json.RemoveFromEnd(TEXT(" })"))) return Reject();
-            TSharedPtr<FJsonObject> Root;
-            if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Root) || !Root) return Reject();
+            const TSharedPtr<FJsonObject>* Root = nullptr;
+            if (!Plan->TryGetObjectField(TEXT("overrides"),Root) || !Root->IsValid()) return Reject();
             TMap<FString,TSharedPtr<FJsonObject>> Groups;
-            for (auto& Pair : Root->Values)
+            for (const auto& Pair : (*Root)->Values)
             {
                 if (Pair.Value->Type != EJson::Object) return Reject();
                 if (Pair.Key == TEXT("properties")) Groups.Add(TEXT(""), Pair.Value->AsObject());
@@ -503,9 +548,8 @@ namespace BlueprintScript
                     Updates.Add(&T,V);
                 }
             }
-            After[DecoratorLine] = Decorator(Targets,Updates);
         }
-        for (int32 I = DecoratorLine + 1; I < Before.Num(); ++I)
+        for (int32 I = 0; I < Before.Num(); ++I)
         {
             if (Before[I].Equals(After[I], ESearchCase::CaseSensitive)) continue;
             const auto* Field = Fields.Find(I);
@@ -538,6 +582,15 @@ namespace BlueprintScript
             Edits.Add(Field->Property, Value);
         }
         if (!Edits.Num() && !Updates.Num()) return Export(Current);
+        if (bOverridesChanged)
+        {
+            const int32 Start = Before[0].StartsWith(TEXT("import ")) ? 1 : 0;
+            if (!Before.IsValidIndex(Start)) return Reject();
+            const int32 Count = BlueprintDecoratorLineCount(Before,Start);
+            if (Count == 0) return Reject();
+            After.RemoveAt(Start,Count,EAllowShrinking::No);
+            After.Insert(Decorator(Targets,Updates),Start);
+        }
         // Commit the new baseline before touching the CDO. A disk conflict must leave UE unchanged.
         UObject* Defaults = BP.GeneratedClass->GetDefaultObject();
         auto Assign = [](void* Target, FProperty* P, double V)

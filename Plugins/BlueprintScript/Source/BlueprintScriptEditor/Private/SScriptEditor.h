@@ -31,6 +31,7 @@ namespace BlueprintScript
         FScriptDocument& GetDocument() { check(Document.IsValid()); return *Document; }
         void RefreshView();
         TSharedPtr<SMultiLineEditableText> GetCodeBox() const { return Code; }
+        TSharedPtr<SEditableTextBox> GetStatusLog() const { return StatusLog; }
         FReply ToggleMethods();
         FReply SetFoldDepth(int32 Depth);
         FReply ToggleAllFolds();
@@ -56,6 +57,7 @@ namespace BlueprintScript
         void RenderFolds();
         TSharedPtr<FScriptDocument> Document;
         TSharedPtr<SMultiLineEditableText> Code;
+        TSharedPtr<SEditableTextBox> StatusLog;
         TSharedPtr<SScrollBox> MethodList;
         TArray<TSharedPtr<SMultiLineEditableText>> Editors;
         TArray<FMethodSlice> Methods;

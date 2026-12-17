@@ -201,7 +201,7 @@ function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")
     return asset;
 }
 
-module.exports = { compile, annotations, fieldSignature, fail };
+module.exports = { compile, annotations, fieldSignature, literal, fail };
 if (require.main === module) {
     try {
         const [, , input, typings] = process.argv;

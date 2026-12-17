@@ -114,7 +114,7 @@ public:
     {
         if (IsRunningCommandlet()) return;
         if (GEditor) InstallEditorHooks();
-        else FCoreDelegates::OnPostEngineInit.AddRaw(this, &FBlueprintScriptEditorModule::InstallEditorHooks);
+        else FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FBlueprintScriptEditorModule::InstallEditorHooks);
     }
 
     void InstallEditorHooks()
@@ -152,7 +152,7 @@ public:
     virtual void ShutdownModule() override
     {
         if (IsRunningCommandlet()) return;
-        FCoreDelegates::OnPostEngineInit.RemoveAll(this);
+        FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
         UPackage::PackageSavedWithContextEvent.Remove(SavedHandle);
         BlueprintScript::ClearScriptSessions();
         FCoreUObjectDelegates::OnObjectConstructed.Remove(ClassHandle);

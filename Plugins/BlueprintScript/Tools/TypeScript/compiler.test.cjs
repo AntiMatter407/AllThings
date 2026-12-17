@@ -15,8 +15,56 @@ test("offline creation reads native classes, components and relative parents", (
     const child='import Base from "./BP_Base_Script";\n@BS.Blueprint() class Child extends Base {\n}';
     assert.equal(declaration(child).module,"./BP_Base_Script");
     assert.equal(sync({current:child.slice(0,-1).replaceAll(" Base"," BSParent"),desired:child}).source,child);
-    assert.throws(()=>declaration(body.replace("@BS.Property()", "@BS.Function() Run(): void {}\n@BS.Property()")), /Unsupported reflected/);
+    const withFunction = declaration(body.replace("@BS.Property()", "@BS.Function() Run(): void {}\n@BS.Property()"));
+    assert.deepEqual(withFunction.functions.map(fn => [fn.name,fn.returnType]), [["Run","void"]]);
     assert.throws(()=>declaration(child.replace("./BP_Base_Script","unknown")), /relative/);
+});
+
+test("function declarations add, rename, export and delete with stable Blueprint identity", () => {
+    const current = "@BS.Blueprint()\nexport default class Test extends UE.Actor {\n";
+    const source = current + "\t@BS.Function({ category: 'Health' })\n\tGetHealth(): BS.int32 { return 1; }\n}\n";
+    const id = "function-graph-guid";
+    const blueprintFunction = {name:"GetHealth",returnType:"BS.int32",parameters:[],category:"Health",id,managed:true};
+
+    const added = sync({current,desired:source,load:true});
+    assert.equal(added.structure,true);
+    assert.deepEqual(added.functions,[{
+        name:"GetHealth",returnType:"BS.int32",parameters:[],category:"Health",renameFrom:"",id:""
+    }]);
+
+    const exported = sync({current,desired:source,functions:[blueprintFunction],
+        functionIds:{GetHealth:id},previousFunctions:{[id]:"GetHealth"}});
+    assert.equal(exported.source,source);
+
+    const renamedSource = source.replaceAll("GetHealth","ReadHealth");
+    const renamed = sync({current,desired:renamedSource,functions:[blueprintFunction],
+        functionIds:{GetHealth:id},previousFunctions:{[id]:"GetHealth"},load:true});
+    assert.equal(renamed.functions[0].name,"ReadHealth");
+    assert.equal(renamed.functions[0].id,id);
+    assert.deepEqual(renamed.removedFunctions,[]);
+
+    const blueprintRename = sync({current,desired:source,functions:[{...blueprintFunction,name:"ReadHealth"}],
+        functionIds:{ReadHealth:id},previousFunctions:{[id]:"GetHealth"}});
+    assert.ok(blueprintRename.source.includes("ReadHealth(): BS.int32"));
+
+    const deleted = sync({current,desired:current+"}\n",functions:[{...blueprintFunction,name:"ReadHealth"}],
+        functionIds:{ReadHealth:id},previousFunctions:{[id]:"ReadHealth"},load:true});
+    assert.deepEqual(deleted.removedFunctions,[id]);
+
+    const exportedBlueprintAddition = sync({current,desired:current+"}\n",functions:[{
+        name:"ReadHealth",returnType:"BS.int32",parameters:[],category:"Health",id,managed:false
+    }],functionIds:{ReadHealth:id},load:false});
+    assert.ok(exportedBlueprintAddition.source.includes("@BS.Function({ category: \"Health\" })"));
+    assert.ok(exportedBlueprintAddition.source.includes("throw new Error(\"Implement ReadHealth in TypeScript\")"));
+
+    const parameterized = source.replace("GetHealth():", "GetHealth(amount: BS.int32):");
+    const withParameter = {...blueprintFunction,parameters:[{name:"amount",type:"BS.int32"}]};
+    const renamedParameter = sync({current,desired:parameterized.replace("amount", "value"),
+        functions:[withParameter],previousFunctions:{[id]:"GetHealth"},load:true});
+    assert.equal(renamedParameter.functionChanges,true);
+    const changedCategory = sync({current,desired:parameterized.replace("Health", "Vitals"),
+        functions:[{...withParameter,category:"Health"}],previousFunctions:{[id]:"GetHealth"},load:true});
+    assert.equal(changedCategory.functionChanges,true);
 });
 
 test("component graph diff keeps source spelling, socket, references and inherited edges", () => {
@@ -65,6 +113,51 @@ test("human formatting, comments and references survive Count rename", () => {
     assert.throws(()=>sync({current,desired:desired.replace("BS.float","boolean"),ids,load:true}),/Invalid default/);
 });
 
+test("legacy overrides expand on export and load separately from local defaults", () => {
+    const body = "class Child extends UE.Actor {\n\t@BS.Property()\n\tCount: BS.int32 = 1;\n";
+    const metadata = [
+        "@BS.Blueprint({",
+        "\toverrides: {",
+        '\t\t"properties": {',
+        '\t\t\t"InitialLifeSpan": 12.5,',
+        '\t\t\t"Speed": 0',
+        "\t\t},",
+        '\t\t"components": {',
+        '\t\t\t"Mesh": {',
+        '\t\t\t\t"RelativeLocation": {',
+        '\t\t\t\t\t"X": 1,',
+        '\t\t\t\t\t"Y": 2',
+        "\t\t\t\t}",
+        "\t\t\t}",
+        "\t\t}",
+        "\t}",
+        "})",
+        ""
+    ].join("\n");
+    const current = metadata + body;
+    const handwritten = body + "\t// Keep this method\n\tread() { return this.Count; }\n}\n";
+    const legacy = "@BS.Blueprint({ overrides: { components: { Mesh: { RelativeLocation: { Y: 2, X: 1 } } }, " +
+        "properties: { Speed: 0, InitialLifeSpan: 12.50 } } })\n" + handwritten;
+    assert.equal(sync({current,desired:legacy,load:true}).overrides,undefined);
+    const exported = sync({current,desired:legacy}).source;
+    assert.equal(exported,metadata + handwritten);
+    assert.equal(sync({current,desired:exported}).source,exported);
+
+    const commented = exported.replace('"X": 1,','"X": 1.0, // keep precision and comment');
+    assert.equal(sync({current,desired:commented}).source,commented);
+    assert.equal(sync({current:current.replace('"Y": 2','"Y": 8'),desired:commented}).source,
+        commented.replace('"Y": 2','"Y": 8'));
+
+    const desired = commented.replace('"Y": 2','"Y": 8').replace("= 1;","= 3;");
+    const plan = sync({current,desired,load:true});
+    assert.equal(plan.body,current.replace("= 1;","= 3;"));
+    assert.deepEqual(plan.overrides,{
+        properties:{InitialLifeSpan:12.5,Speed:0},
+        components:{Mesh:{RelativeLocation:{X:1,Y:8}}}
+    });
+    assert.deepEqual(sync({current,desired:"@BS.Blueprint()\n"+handwritten,load:true}).overrides,{});
+});
+
 test("reject ambiguous bulk renames and migrate generated metadata", () => {
     const current = "@BS.Blueprint()\nclass Test extends UE.Actor {\n@BS.Property() A: number;\n@BS.Property() B: number;\n";
     const desired = current.replace(" A:", " C:").replace(" B:", " D:")+"}";
@@ -86,11 +179,65 @@ function fixture(t) {
         write("Ball.ts", text);
         return compile(path.join(dir, "Ball.ts"), dir);
     };
-    return { read, write, build };
+    return { dir, read, write, build };
 }
 
 const header = 'import * as UE from "ue";\nimport { BS } from "blueprintscript";\n';
 const actor = body => header + '@BS.Blueprint()\nexport default class Ball extends UE.Actor {\n' + body + '\n}';
+
+test("showcase scripts emit asset declarations, native and parent bindings, and ordinary JS", t => {
+    const {dir, read} = fixture(t);
+    const examples = path.join(__dirname, "../../../../Scripts/BlueprintScriptExamples");
+    const baseName = "BP_ActorFeatureShowcase_Script";
+    const childName = "BP_ActorFeatureChild_Script";
+    const base = compile(path.join(examples,baseName + ".ts"),dir);
+    compile(path.join(examples,childName + ".ts"),dir);
+    assert.deepEqual(base.fields.filter(field => field.kind === "Property").map(field => field.type),
+        ["BS.float","number","boolean","BS.int32"]);
+    assert.deepEqual(base.methods.filter(method => method.kind === "Function").map(method => method.name),
+        ["DistanceForSteps","SetMeshHidden"]);
+    assert.equal(base.fields.find(field => field.name === "Marker").args[0].socket,"Grip");
+    const child = JSON.parse(read(childName + ".asset.json"));
+    assert.equal(child.decorators[0].args[0].overrides.properties.Speed,0);
+    assert.equal(child.fields[0].args[0].attachTo,"Mesh");
+
+    const bindings = JSON.parse(read(baseName + ".bindings.json"));
+    const reflected = bindings.methods.filter(method => method.kind !== "Function");
+    assert.deepEqual(reflected.map(method => [method.name,method.kind]),
+        [["ReceiveBeginPlay","Override"],["ProbeInteract","Implement"],["OnProbeReset","Event"]]);
+    assert.deepEqual(reflected[0].args,[{source:"Native",type:"UE.Actor"}]);
+    assert.deepEqual(reflected[1].args,[{symbol:"UE.BlueprintScriptProbe"}]);
+    assert.equal(reflected[1].parameters[0].type,"BS.int32");
+    const childBindings = JSON.parse(read(childName + ".bindings.json"));
+    assert.deepEqual(childBindings.methods[0].args,[{source:"Parent",type:"ActorFeatureShowcase"}]);
+
+    const modules = new Map([["ue",{Actor:class { ReceiveBeginPlay() { this.began = true; } }}]]);
+    for (const name of [baseName,childName]) {
+        const exports = {};
+        vm.runInNewContext(read(name + ".js"),{exports,require(id) {
+            assert.ok(modules.has(id),"Unexpected runtime import: "+id);
+            return modules.get(id);
+        }});
+        modules.set("./"+name,exports);
+    }
+    const Child = modules.get("./"+childName).default;
+    const childInstance = new Child();
+    Object.assign(childInstance,{Speed:12,SpeedMultiplier:1.5,bMovementEnabled:true,MaxSteps:1});
+    childInstance.ChildAnchor = {SetHiddenInGame(hidden) { assert.equal(hidden,false); }};
+    childInstance.Marker = {SetHiddenInGame(hidden) { assert.equal(hidden,false); }};
+    assert.equal(childInstance.previewStep(),9);
+    assert.equal(childInstance.DistanceForSteps(5,2),36);
+
+    const Base = modules.get("./"+baseName).default;
+    const target = new Base();
+    const instance = new Child();
+    instance.ProbeInteract(8);
+    instance.ReceiveBeginPlay();
+    assert.equal(instance.began,true);
+    assert.equal(instance.ProbeInteract(0),1);
+    assert.equal(instance.interactWith(target,3),3);
+    assert.equal(instance.ProbeInteract(0),1);
+});
 
 test("single source emits the asset, bindings, executable JS and map", t => {
     const {read, write, build} = fixture(t);

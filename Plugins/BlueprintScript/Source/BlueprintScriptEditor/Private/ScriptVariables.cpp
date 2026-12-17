@@ -1,4 +1,5 @@
 #include "ScriptVariables.h"
+#include "ScriptFunctions.h"
 #include "Engine/Blueprint.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
@@ -85,6 +86,7 @@ namespace BlueprintScript
             Request->SetBoolField(TEXT("load"),Load);
             if (BP) Request->SetObjectField(TEXT("ids"),Names(*BP,false));
             else Request->SetBoolField(TEXT("declaration"),true);
+            if (BP) AddFunctionState(*BP,*Request);
             const FString Last = BP ? BP->GetOutermost()->GetMetaData().GetValue(BP,Key) : FString();
             TSharedPtr<FJsonObject> Previous;
             if (!Last.IsEmpty() && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Last),Previous))

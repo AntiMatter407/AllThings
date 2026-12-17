@@ -3,6 +3,7 @@
 #include "ScriptBinding.h"
 #include "ScriptDocument.h"
 #include "ScriptVariables.h"
+#include "ScriptFunctions.h"
 #include "ActorScript.h"
 #include "Components/SceneComponent.h"
 #include "Dom/JsonObject.h"
@@ -43,7 +44,11 @@ namespace BlueprintScript
         FKismetEditorUtilities::CompileBlueprint(&BP);
         if (!BP.GeneratedClass || BP.Status == BS_Error) return false;
         const auto& Rows = Schema.GetArrayField(TEXT("rows"));
-        return Rows.IsEmpty() || ApplyScriptVariables(BP,Rows,true,Problem);
+        if (!Rows.IsEmpty() && !ApplyScriptVariables(BP,Rows,true,Problem)) return false;
+        const auto& Functions = Schema.GetArrayField(TEXT("functions"));
+        if (!Functions.IsEmpty() && !ApplyScriptFunctions(BP,Functions,{},true,Problem)) return false;
+        if (!Functions.IsEmpty()) RememberFunctions(BP,&Functions);
+        return true;
     }
 
     bool PrepareBlueprints(const TSet<FString>& Packages, bool CreateMissing,

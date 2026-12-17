@@ -77,8 +77,17 @@ bool FScriptComponentsTest::RunTest(const FString&)
     if (!TestNotNull(TEXT("Add component"),Shape)) return false;
     const auto Id = Shape->VariableGuid;
     CastChecked<USceneComponent>(Shape->ComponentTemplate)->SetRelativeLocation(FVector(1,2,3));
+    CastChecked<USceneComponent>(SCS->FindSCSNode(TEXT("Arm"))->ComponentTemplate)->SetHiddenInGame(true);
     if (!TestTrue(TEXT("Export relative location"),SyncActor(*BP,D,EActorTransfer::Export) &&
-        D.Text.Contains(TEXT("RelativeLocation")))) return false;
+        D.Text.Contains(TEXT("\n\t\t\t\"Shape\": {\n\t\t\t\t\"RelativeLocation\": {")) &&
+        D.Text.Contains(TEXT("\n\t\t\t\t\t\"X\": 1")) &&
+        D.Text.Contains(TEXT("\n\t\t\t\t\t\"Y\": 2")) &&
+        D.Text.Contains(TEXT("\n\t\t\t\t\t\"Z\": 3")) &&
+        D.Text.Contains(TEXT("\n\t\t\t\"Arm\": {\n\t\t\t\t\"bHiddenInGame\": true")))) return false;
+    D.Text.ReplaceInline(TEXT("\"Y\": 2"),TEXT("\"Y\": 6"));
+    if (!Apply(BP,D)) return false;
+    TestTrue(TEXT("Changing one axis preserves the others"),
+        CastChecked<USceneComponent>(Shape->ComponentTemplate)->GetRelativeLocation()==FVector(1,6,3));
     D.Text.ReplaceInline(TEXT("Shape!"),TEXT("Sensor!"));
     if (!Apply(BP,D)) return false;
     TestTrue(TEXT("Rename keeps GUID"),SCS->FindSCSNode(TEXT("Sensor"))==Shape && Shape->VariableGuid==Id);
@@ -88,7 +97,7 @@ bool FScriptComponentsTest::RunTest(const FString&)
     TestTrue(TEXT("Retype, preserve transform and reparent"),Shape->ComponentClass==USphereComponent::StaticClass() &&
         Shape->VariableGuid==Id && Shape->AttachToName==TEXT("Grip") &&
         SCS->FindSCSNode(TEXT("Pivot"))->GetChildNodes().Contains(Shape) &&
-        CastChecked<USceneComponent>(Shape->ComponentTemplate)->GetRelativeLocation()==FVector(1,2,3));
+        CastChecked<USceneComponent>(Shape->ComponentTemplate)->GetRelativeLocation()==FVector(1,6,3));
     const FString Valid = D.Text;
     D.Text.ReplaceInline(TEXT("attachTo:'Pivot'"),TEXT("attachTo:'Arm'"));
     TestTrue(TEXT("Cycle rejected"),D.Save() && !SyncActor(*BP,D,EActorTransfer::Load) &&
@@ -134,6 +143,10 @@ bool FScriptComponentsTest::RunTest(const FString&)
     const FString NoOverrides = Child.Text;
     Child.Text.ReplaceInline(TEXT("@BS.Blueprint()"),TEXT("@BS.Blueprint({overrides:{components:{Boom:{RelativeRotation:{Yaw:30},RelativeScale3D:{Z:2}}}}})"));
     if (!Apply(Derived,Child)) return false;
+    TestTrue(TEXT("Legacy single-line overrides expand on export"),
+        Child.Text.Contains(TEXT("\n\t\t\t\"Boom\": {")) &&
+        Child.Text.Contains(TEXT("\n\t\t\t\t\"RelativeRotation\": {\n\t\t\t\t\t\"Yaw\": 30")) &&
+        Child.Text.Contains(TEXT("\n\t\t\t\t\"RelativeScale3D\": {\n\t\t\t\t\t\"Z\": 2")));
     auto* Override = CastChecked<USceneComponent>(Boom->GetActualComponentTemplate(CastChecked<UBlueprintGeneratedClass>(Derived->GeneratedClass)));
     TestTrue(TEXT("Inherited transform is isolated"),Override!=Boom->ComponentTemplate &&
         Override->GetRelativeRotation().Yaw==30 && Override->GetRelativeScale3D()==FVector(1,1,2) &&

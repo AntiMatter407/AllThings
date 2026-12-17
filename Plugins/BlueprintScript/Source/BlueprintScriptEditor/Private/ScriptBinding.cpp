@@ -1,5 +1,6 @@
 #include "ScriptBinding.h"
 #include "ScriptVariables.h"
+#include "ScriptFunctions.h"
 #include "ActorScript.h"
 #include "ScriptLanguage.h"
 #include "BlueprintScriptSettings.h"
@@ -180,6 +181,7 @@ namespace BlueprintScript
             return false;
         }
         RememberVariables(Blueprint);
+        RememberFunctions(Blueprint,nullptr,nullptr,true);
         return true;
     }
 

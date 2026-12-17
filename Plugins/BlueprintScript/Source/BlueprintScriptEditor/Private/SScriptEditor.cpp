@@ -298,6 +298,24 @@ namespace BlueprintScript
                 .Padding(0, 8, 0, 0)
                 [
                     SNew(SVerticalBox)
+                    + SVerticalBox::Slot().AutoHeight().Padding(8, 4)
+                    [
+                        SNew(SHorizontalBox)
+                        + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(0, 0, 8, 0)
+                        [
+                            SAssignNew(Search, SEditableTextBox)
+                            .HintText_Lambda([] { return Label(TEXT("查找   Ctrl+F"), TEXT("Find   Ctrl+F")); })
+                            .SelectAllTextWhenFocused(true)
+                            .ClearKeyboardFocusOnCommit(false)
+                            .OnTextChanged(this, &SScriptEditor::FindMatches)
+                        ]
+                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0)
+                        [ SNew(STextBlock).Text_Lambda([this] { return FText::FromString(FString::Printf(TEXT("%d/%d"), Hit+1, Hits.Num())); }) ]
+                        + SHorizontalBox::Slot().AutoWidth()
+                        [ SNew(SButton).Text(FText::FromString(TEXT("↑"))).OnClicked(this, &SScriptEditor::StepMatch, -1) ]
+                        + SHorizontalBox::Slot().AutoWidth().Padding(2, 0, 0, 0)
+                        [ SNew(SButton).Text(FText::FromString(TEXT("↓"))).OnClicked(this, &SScriptEditor::StepMatch, 1) ]
+                    ]
                     + SVerticalBox::Slot().FillHeight(1)
                     [
                         SAssignNew(MethodList, SScrollBox)
@@ -345,26 +363,14 @@ namespace BlueprintScript
                 SNew(SHorizontalBox)
                 + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
                 [
-                    SNew(STextBlock).AutoWrapText(true).Text(this, &SScriptEditor::Status)
+                    SAssignNew(StatusLog, SEditableTextBox)
+                    .Text(this, &SScriptEditor::Status)
+                    .IsReadOnly(true)
+                    .ClearKeyboardFocusOnCommit(false)
+                    .ToolTipText(Label(TEXT("只读日志，可选择文本并按 Ctrl+C 复制"),
+                        TEXT("Read-only log. Select text and press Ctrl+C to copy.")))
                 ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(8, 0)
-                [
-                    SNew(SBox).WidthOverride(160)
-                    [
-                        SAssignNew(Search, SEditableTextBox)
-                        .HintText_Lambda([] { return Label(TEXT("查找   Ctrl+F"), TEXT("Find   Ctrl+F")); })
-                        .SelectAllTextWhenFocused(true)
-                        .ClearKeyboardFocusOnCommit(false)
-                        .OnTextChanged(this, &SScriptEditor::FindMatches)
-                    ]
-                ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                [ SNew(STextBlock).Text_Lambda([this] { return FText::FromString(FString::Printf(TEXT("%d/%d "), Hit+1, Hits.Num())); }) ]
-                + SHorizontalBox::Slot().AutoWidth()
-                [ SNew(SButton).Text(FText::FromString(TEXT("↑"))).OnClicked(this, &SScriptEditor::StepMatch, -1) ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(2,0,8,0)
-                [ SNew(SButton).Text(FText::FromString(TEXT("↓"))).OnClicked(this, &SScriptEditor::StepMatch, 1) ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                + SHorizontalBox::Slot().AutoWidth().Padding(8, 0).VAlign(VAlign_Center)
                 [
                     SNew(STextBlock).Text_Lambda([this] {
                         const FTextLocation Cursor = VisibleEditor()->GetCursorLocation();

@@ -60,7 +60,7 @@ bool FScriptSessionTest::RunTest(const FString&)
     auto Tab = Editor->GetTabManager()->TryInvokeTab(FTabId(TEXT("BlueprintScript.Script")));
     if (!Tab) return false;
     auto Panel = StaticCastSharedPtr<SScriptEditor>(Tab->GetContent().ToSharedPtr());
-    Source.ReplaceInline(TEXT("\"InitialLifeSpan\":12"),TEXT("\"InitialLifeSpan\":24"));
+    Source.ReplaceInline(TEXT("\"InitialLifeSpan\": 12"),TEXT("\"InitialLifeSpan\": 24"));
     FFileHelper::SaveStringToFile(Source,*File);
     Panel->Sync();
     TestEqual(TEXT("External save isolated"),Actor->InitialLifeSpan,0.f);
@@ -78,8 +78,8 @@ bool FScriptSessionTest::RunTest(const FString&)
         FFileHelper::LoadFileToString(Disk,*File) && Disk == Source);
     Args.SaveFlags = SAVE_None;
     TestTrue(TEXT("Asset save exports"),UPackage::SavePackage(Package,BP,*AssetFile,Args) &&
-        FFileHelper::LoadFileToString(Disk,*File) && Disk.Contains(TEXT("\"InitialLifeSpan\":36")));
-    Disk.ReplaceInline(TEXT("\"InitialLifeSpan\":36"), TEXT("\"InitialLifeSpan\":48"));
+        FFileHelper::LoadFileToString(Disk,*File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 36")));
+    Disk.ReplaceInline(TEXT("\"InitialLifeSpan\": 36"), TEXT("\"InitialLifeSpan\": 48"));
     FFileHelper::SaveStringToFile(Disk,*File);
     Actor->InitialLifeSpan = 60;
     Package->SetDirtyFlag(true);
@@ -137,16 +137,16 @@ bool FScriptSaveSyncTest::RunTest(const FString&)
     if (!TestTrue(TEXT("Save Blueprint syncs script"), UPackage::SavePackage(Package, BP, *AssetFile, Args))) return false;
     FString Disk;
     TestTrue(TEXT("Saved Blueprint updates memory script"),
-        Doc.Text.Contains(TEXT("\"InitialLifeSpan\":15")) && !Panel->IsDirty());
+        Doc.Text.Contains(TEXT("\"InitialLifeSpan\": 15")) && !Panel->IsDirty());
     TestTrue(TEXT("Saved Blueprint updates disk script"),
-        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\":15")));
+        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 15")));
     TArray<uint8> BlueprintBeforeScriptSave;
     FFileHelper::LoadFileToArray(BlueprintBeforeScriptSave, *AssetFile);
 
-    Doc.Text.ReplaceInline(TEXT("\"InitialLifeSpan\":15"), TEXT("\"InitialLifeSpan\":25"));
+    Doc.Text.ReplaceInline(TEXT("\"InitialLifeSpan\": 15"), TEXT("\"InitialLifeSpan\": 25"));
     Panel->RefreshView();
     TestTrue(TEXT("Script edit stays in memory"), Panel->IsDirty() && Actor->InitialLifeSpan == 15 &&
-        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\":15")));
+        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 15")));
     Tab->RequestCloseTab();
     Tab.Reset();
     Panel.Reset();
@@ -154,11 +154,11 @@ bool FScriptSaveSyncTest::RunTest(const FString&)
     if (!TestTrue(TEXT("Reopen Script tab"), Tab.IsValid())) return false;
     Panel = StaticCastSharedPtr<SScriptEditor>(Tab->GetContent().ToSharedPtr());
     TestTrue(TEXT("Script memory survives closing the tab"),
-        Panel->IsDirty() && Doc.Text.Contains(TEXT("\"InitialLifeSpan\":25")) &&
-        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\":15")));
+        Panel->IsDirty() && Doc.Text.Contains(TEXT("\"InitialLifeSpan\": 25")) &&
+        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 15")));
     Panel->Save();
     TestTrue(TEXT("Save Script updates disk script"),
-        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\":25")));
+        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 25")));
     TestTrue(TEXT("Save Script updates memory Blueprint without saving the asset"),
         Actor->InitialLifeSpan == 25 && Package->IsDirty() && !Panel->IsDirty());
     TArray<uint8> BlueprintAfterScriptSave;
@@ -169,8 +169,8 @@ bool FScriptSaveSyncTest::RunTest(const FString&)
     if (!TestTrue(TEXT("Save Blueprint after script save"),
         UPackage::SavePackage(Package, BP, *AssetFile, Args))) return false;
     TestTrue(TEXT("Save Blueprint updates disk and memory script"),
-        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\":35")) &&
-        Doc.Text.Contains(TEXT("\"InitialLifeSpan\":35")) && !Panel->IsDirty());
+        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 35")) &&
+        Doc.Text.Contains(TEXT("\"InitialLifeSpan\": 35")) && !Panel->IsDirty());
     return !HasAnyErrors();
 }
 
@@ -217,6 +217,7 @@ bool FBlueprintScriptEditorTest::RunTest(const FString&)
     auto Panel = StaticCastSharedPtr<SScriptEditor>(Tab->GetContent().ToSharedPtr());
     Panel->Sync();
     auto Code = Panel->GetCodeBox();
+    TestTrue(TEXT("Status log is read-only and selectable"), Panel->GetStatusLog()->IsReadOnly());
     TestFalse(TEXT("Default hides method body"), Code->GetText().ToString().Contains(TEXT("this.speed = 120")));
     Panel->SetFoldDepth(0);
     TestFalse(TEXT("Class folds"), Code->GetText().ToString().Contains(TEXT("ReceiveBeginPlay")));
