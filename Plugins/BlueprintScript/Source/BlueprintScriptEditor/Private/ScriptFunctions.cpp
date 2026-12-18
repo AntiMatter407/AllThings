@@ -100,6 +100,8 @@ namespace BlueprintScript
                 TArray<UK2Node_FunctionEntry*> Entries;
                 Graph->GetNodesOfClass(Entries);
                 if (Entries.Num() != 1) continue;
+                const UClass* Owner = Entries[0]->FunctionReference.GetMemberParentClass();
+                if (Owner && Owner != BP.GeneratedClass && Owner != BP.SkeletonGeneratedClass) continue;
 
                 FGraphInfo& Info = Result.AddDefaulted_GetRef();
                 Info.Graph = Graph;
@@ -364,6 +366,8 @@ namespace BlueprintScript
             if (!Graph) return Fail(TEXT("Missing Blueprint function to delete: ") + IdText);
             if (IsReferenced(Graph->Name))
                 return Fail(TEXT("Cannot delete referenced Blueprint function: ") + Graph->Name.ToString());
+            if (HasFunctionBody(*Graph))
+                return Fail(TEXT("Cannot delete a Blueprint function with graph nodes: ") + Graph->Name.ToString());
             RemovedIds.Add(Id);
         }
 

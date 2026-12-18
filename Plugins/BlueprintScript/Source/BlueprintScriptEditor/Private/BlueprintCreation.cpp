@@ -4,6 +4,7 @@
 #include "ScriptDocument.h"
 #include "ScriptVariables.h"
 #include "ScriptFunctions.h"
+#include "ScriptGraphs.h"
 #include "ActorScript.h"
 #include "Components/SceneComponent.h"
 #include "Dom/JsonObject.h"
@@ -105,7 +106,8 @@ namespace BlueprintScript
                 BP = FKismetEditorUtilities::CreateBlueprint(Parent,Package,*Name,BPTYPE_Normal,
                     UBlueprint::StaticClass(),UBlueprintGeneratedClass::StaticClass());
                 if (!BP || !CreateMembers(*BP,*Schema,Doc.Problem) ||
-                    !SyncActor(*BP,Doc,EActorTransfer::Load))
+                    !SyncActor(*BP,Doc,EActorTransfer::Load,true) ||
+                    !ApplyScriptGraphs(*BP,Schema->GetArrayField(TEXT("graphs")),Doc.Problem,true))
                     return Fail(TEXT("Cannot reconstruct interface, component or defaults. ") + Doc.Problem.ToString());
                 NewSources.Add(Asset,Doc.Text);
                 UE_LOG(LogTemp,Display,TEXT("BlueprintScript: CREATE %s -> %s"),*Path,*Asset);

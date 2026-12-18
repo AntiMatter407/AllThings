@@ -109,11 +109,88 @@ test("component graph diff keeps source spelling, socket, references and inherit
     assert.match(relink.normalized,/attachTo:'Arm'/);
 });
 
+test("Blueprint graph data preserves native nodes, layout and connections", () => {
+    const header = "@BS.Blueprint()\nexport default class Test extends UE.Actor {\n";
+    const nodeText = [
+        'Begin Object Class=/Script/BlueprintGraph.K2Node_FunctionEntry Name="K2Node_FunctionEntry_0"',
+        "  NodePosX=0",
+        "  NodePosY=48",
+        '  CustomProperties Pin (PinId=A5FFC7D04D488E2DC2CEB19943333A86,PinName="then",Direction="EGPD_Output",PinType.PinCategory="exec")',
+        "End Object",
+        ""
+    ].join("\n");
+    const graph = {
+        kind: "function",
+        name: "PreviewStep",
+        schema: "/Script/BlueprintGraph.EdGraphSchema_K2",
+        nodes: nodeText
+    };
+    const empty = header;
+    const functionSource = empty + "\t@BS.Function()\n\tPreviewStep(): void {}\n}\n";
+    const blueprintFunction={name:"PreviewStep",returnType:"void",parameters:[],category:"",id:"preview-id"};
+    const exported = sync({current:empty,desired:functionSource,graphs:[graph],functions:[blueprintFunction]});
+    assert.match(exported.source,/@BS\.GraphData\([\s\S]*?\n\t@BS\.Function\(\)\n\tPreviewStep/);
+    assert.doesNotMatch(exported.source,/\n@BS\.GraphData\([\s\S]*?PreviewStep/);
+    assert.ok(exported.source.includes(nodeText));
+
+    const moved = exported.source.replace("NodePosX=0","NodePosX=304");
+    const changed = sync({current:exported.source.slice(0,-2),desired:moved,load:true});
+    assert.equal(changed.graphDataChanges,true);
+    assert.equal(changed.graphs[0].nodes,nodeText.replace("NodePosX=0","NodePosX=304"));
+
+    const stable = sync({current:moved.slice(0,-2),desired:moved,load:true});
+    assert.equal(stable.graphDataChanges,false);
+    assert.equal(stable.graphs[0].nodes,changed.graphs[0].nodes);
+    assert.equal(sync({current:empty,desired:exported.source,graphs:changed.graphs,
+        functions:[blueprintFunction]}).source,moved);
+    const generated = sync({current:empty,desired:empty+"}\n",graphs:[graph],functions:[blueprintFunction]}).source;
+    assert.match(generated,/\n\t@BS\.GraphData\(\{[\s\S]*?\n\t@BS\.Function\(\)\n\tPreviewStep/);
+
+    const eventGraph={kind:"event",name:"EventGraph",schema:graph.schema,nodes:nodeText};
+    const eventExport=sync({current:empty,desired:functionSource,graphs:[graph,eventGraph],functions:[blueprintFunction]});
+    assert.match(eventExport.source,/\n@BS\.GraphData\(\{[\s\S]*?kind: "event"[\s\S]*?\}\)\nexport default class/);
+    assert.match(eventExport.source,/@BS\.GraphData\([\s\S]*?kind: "function"[\s\S]*?\n\t@BS\.Function/);
+    assert.match(eventExport.source,/^\t@BS\.GraphData/m);
+    assert.doesNotMatch(eventExport.source,/^\t\t@BS\.GraphData/m);
+    assert.deepEqual(declaration(eventExport.source).graphs.map(item=>item.kind).sort(),["event","function"]);
+});
+
+test("structured graph tables represent UE windows and infer method identity", () => {
+    const header='@BS.Blueprint()\nexport default class Test extends UE.Actor implements UE.BlueprintScriptProbe {\n';
+    const method='\t@BS.Implement(UE.BlueprintScriptProbe)\n\tProbeInteract(Delta: BS.int32): BS.int32 { return Delta; }\n';
+    const event={kind:"event",name:"EventGraph",nodes:{
+        BeginPlay:{type:"Event",owner:"UE.Actor",member:"ReceiveBeginPlay"},
+        Reset:{type:"CustomEvent",member:"OnProbeReset",pos:[0,320]},
+        Set:{type:"VariableSet",member:"Count",defaults:{Count:0}},
+        Call:{type:"CallFunction",member:"OnProbeReset",pos:[250,0]}
+    },links:{"BeginPlay.then":"Call.execute","Reset.then":"Set.execute"}};
+    const construction={kind:"construction",name:"UserConstructionScript",nodes:{Entry:{type:"FunctionEntry"}}};
+    const implementation={kind:"interface",name:"ProbeInteract",owner:"/Script/BlueprintScriptRuntime.BlueprintScriptProbe",
+        nodes:{Entry:{type:"FunctionEntry"},Return:{type:"FunctionResult",pos:[320,-64]}},
+        links:{"Entry.then":"Return.execute","Entry.Delta":"Return.ReturnValue"}};
+    const graphs=[event,construction,implementation];
+    const source=sync({current:header,desired:header+method+"}\n",graphs}).source;
+    assert.match(source,/BeginPlay: \{ type: "Event", owner: "UE.Actor"/);
+    assert.match(source,/"Reset.then": "Set.execute"/);
+    assert.match(source,/\t@BS.GraphData\(\{\n\t\tnodes: \{/);
+    const parsed=declaration(source).graphs;
+    assert.deepEqual(parsed.slice(0,2),[event,construction]);
+    assert.deepEqual(parsed[2],{...implementation,owner:"UE.BlueprintScriptProbe"});
+    const current=graphs.map(graph=>"@BS.GraphData("+JSON.stringify(graph)+")\n").join("")+header+method;
+    assert.equal(sync({current,desired:source,load:true}).graphDataChanges,false);
+    assert.equal(sync({current,desired:source.replace("[320, -64]","[480, -64]"),load:true}).graphDataChanges,true);
+    assert.equal(sync({current,desired:source,graphs}).source,source);
+    assert.throws(()=>declaration(source.replace("Call.execute","Missing.execute")),/Invalid Blueprint graph link/);
+    assert.throws(()=>declaration(source.replace('Entry: { type: "FunctionEntry" }','Entry: {type:"FunctionEntry"}, Entry:{type:"FunctionEntry"}')),/Duplicate graph table field/);
+    assert.throws(()=>declaration(source.replace('kind: "event",','')),/Invalid Blueprint graph data/);
+});
+
 test("human formatting, comments and references survive Count rename", () => {
     const current = "@BS.Blueprint()\nexport default class Test extends UE.Actor {\n\t@BS.Property()\n\tCount: BS.float = 0.3;\n";
     const desired = current.split("\t")[0] + '  // Count\n  @BS.Property() Count : BS.float=0.30; // hi\n  read(){ return this.Count; }\n}\n';
     const ids = {Count:"internal"};
     assert.equal(sync({current,desired,ids}).source,desired);
+    assert.throws(()=>sync({current:current.split("\t")[0],desired,ids}),/Count is missing from the asset and is still used/);
     const renamed = desired.replace("Count :","Amount :").replace("this.Count","this.Amount");
     const plan = sync({current,desired:renamed,ids,load:true});
     assert.equal(plan.rows[0].id,ids.Count);
@@ -198,6 +275,27 @@ function fixture(t) {
 const header = 'import * as UE from "ue";\nimport { BS } from "blueprintscript";\n';
 const actor = body => header + '@BS.Blueprint()\nexport default class Ball extends UE.Actor {\n' + body + '\n}';
 
+test("function GraphData compiles as editor metadata and is erased from runtime JS",t=>{
+    const {build,read}=fixture(t);
+    const nodeText='Begin Object Class=/Script/BlueprintGraph.K2Node_FunctionEntry Name="Entry"\n'+
+        '  NodePosX=64\n  NodePosY=96\n'+
+        '  CustomProperties Pin (PinId=A5FFC7D04D488E2DC2CEB19943333A86,PinName="then",Direction="EGPD_Output")\n'+
+        'End Object\n';
+    const encoded=JSON.stringify(nodeText).slice(1,-1);
+    const source=actor('@BS.GraphData({kind:"function",name:"ReadValue",nodes:"'+encoded+'"})\n'+
+        '@BS.Function()\nReadValue(): BS.int32 { return 1; }');
+    const asset=build(source);
+    assert.deepEqual(asset.methods.map(method=>method.name),["ReadValue"]);
+    assert.deepEqual(asset.methods[0].graphData,{kind:"function",name:"ReadValue",nodes:nodeText});
+    assert.doesNotMatch(read("Ball.js"),/BS\.GraphData|K2Node_FunctionEntry|NodePosX/);
+    assert.equal(declaration(source).graphs[0].nodes,nodeText);
+    const structured=actor('@BS.GraphData({nodes:{Entry:{type:"FunctionEntry"},Return:{type:"FunctionResult",defaults:{ReturnValue:0}}},links:{"Entry.then":"Return.execute"}})\n'+
+        '@BS.Function()\nReadValue(): BS.int32 { return 1; }');
+    const graphAsset=build(structured);
+    assert.equal(graphAsset.methods[0].graphData.nodes.Return.defaults.ReturnValue,0);
+    assert.doesNotMatch(read("Ball.js"),/BS\.GraphData|FunctionEntry|ReturnValue/);
+});
+
 test("fresh Blueprint source uses member overrides and tables",()=>{
     const current='@BS.Blueprint({ overrides:{properties:{Speed:0},components:{Arm:{RelativeLocation:{Z:30}},Mesh:{bVisible:false}}}})\n'+
         'export default class Test extends UE.Actor {\n@BS.Component({attachTo:"Mesh"}) Arm!: UE.BoxComponent;\n';
@@ -249,23 +347,46 @@ test("showcase scripts emit asset declarations, native and parent bindings, and 
     const base = compile(path.join(examples,baseName + ".ts"),dir);
     compile(path.join(examples,childName + ".ts"),dir);
     assert.deepEqual(base.fields.filter(field => field.kind === "Property").map(field => field.type),
-        ["BS.float","number","boolean","BS.int32"]);
+        ["BS.float","number","boolean","BS.int32","BS.int32"]);
     assert.deepEqual(base.methods.filter(method => method.kind === "Function").map(method => method.name),
         ["DistanceForSteps","SetMeshHidden"]);
-    assert.equal(base.fields.find(field => field.name === "Marker").args[0].socket,"Grip");
+    assert.deepEqual(base.fields.find(field => field.name === "Marker").table,{
+        type:"UE.SceneComponent",attachTo:"Mesh",socket:"Grip",props:Object.create(null)
+    });
     const child = JSON.parse(read(childName + ".asset.json"));
-    assert.equal(child.decorators[0].args[0].overrides.properties.Speed,0);
-    assert.equal(child.fields[0].args[0].attachTo,"Mesh");
+    assert.deepEqual(child.decorators[0].args,[]);
+    const overrides = Object.fromEntries(child.fields.filter(field => field.kind === "Override")
+        .map(field => [field.name,field.default]));
+    assert.deepEqual(overrides,{
+        InitialLifeSpan:12.5,
+        Speed:0,
+        Mesh:{RelativeLocation:{X:24,Y:-8},RelativeRotation:{Yaw:30},RelativeScale3D:{Z:2}},
+        Marker:{bHiddenInGame:true},
+        Root:{RelativeScale3D:{X:1.1124999751336873}}
+    });
+    const anchor = child.fields.find(field => field.name === "ChildAnchor");
+    assert.equal(anchor.table.attachTo,"Root");
+    assert.equal(anchor.table.type,"UE.SceneComponent");
+    assert.doesNotMatch(read(childName + ".js"),/this\.(InitialLifeSpan|Speed|Mesh|Marker|ChildAnchor)\s*=/);
 
     const bindings = JSON.parse(read(baseName + ".bindings.json"));
     const reflected = bindings.methods.filter(method => method.kind !== "Function");
     assert.deepEqual(reflected.map(method => [method.name,method.kind]),
         [["ReceiveBeginPlay","Override"],["ProbeInteract","Implement"],["OnProbeReset","Event"]]);
-    assert.deepEqual(reflected[0].args,[{source:"Native",type:"UE.Actor"}]);
+    assert.deepEqual(reflected[0].args,[]);
     assert.deepEqual(reflected[1].args,[{symbol:"UE.BlueprintScriptProbe"}]);
     assert.equal(reflected[1].parameters[0].type,"BS.int32");
     const childBindings = JSON.parse(read(childName + ".bindings.json"));
-    assert.deepEqual(childBindings.methods[0].args,[{source:"Parent",type:"ActorFeatureShowcase"}]);
+    assert.deepEqual(childBindings.methods.map(method => [method.name,method.kind,method.args]),
+        [["OnProbeReset","Override",[]],["ProbeInteract","Override",[]]]);
+
+    for (const [asset,expected] of [[base,5],[child,3]]) {
+        const graphs = asset.decorators.filter(dec => dec.kind === "GraphData").map(dec => dec.args[0])
+            .concat(asset.methods.map(method => method.graphData).filter(Boolean));
+        assert.equal(graphs.length,expected);
+        assert.ok(graphs.every(graph => graph.nodes && typeof graph.nodes === "object"));
+    }
+    assert.equal(child.methods.find(method => method.name === "ProbeInteract").graphData.kind,"interface");
 
     const modules = new Map([["ue",{Actor:class { ReceiveBeginPlay() { this.began = true; } }}]]);
     for (const name of [baseName,childName]) {
@@ -286,7 +407,9 @@ test("showcase scripts emit asset declarations, native and parent bindings, and 
 
     const Base = modules.get("./"+baseName).default;
     const target = new Base();
+    target.interactionCount = 0;
     const instance = new Child();
+    instance.interactionCount = 0;
     instance.ProbeInteract(8);
     instance.ReceiveBeginPlay();
     assert.equal(instance.began,true);

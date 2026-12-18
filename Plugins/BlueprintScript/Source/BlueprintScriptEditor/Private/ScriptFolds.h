@@ -13,6 +13,7 @@ namespace BlueprintScript
         FString View;
 
         void Parse(const FString& Source);
+        void Reset(const FString& Source);
         void Project(const FString& Source);
         bool Edit(const FString& Input, FString& Source);
         void SetDepth(int32 Depth);

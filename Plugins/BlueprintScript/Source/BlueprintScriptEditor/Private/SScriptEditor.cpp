@@ -3,6 +3,7 @@
 #include "Framework/Notifications/NotificationManager.h"
 #include "Widgets/Notifications/SNotificationList.h"
 #include "Fonts/FontMeasure.h"
+#include "Algo/BinarySearch.h"
 #include "Widgets/Input/SCheckBox.h"
 #include "ActorScript.h"
 #include "ScriptVariables.h"
@@ -11,6 +12,7 @@
 #include "BlueprintEditor.h"
 #include "Engine/Blueprint.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Text/SlateTextLayout.h"
 #include "Misc/MessageDialog.h"
 #include "ScriptBinding.h"
 #include "ScriptHighlight.h"
@@ -19,21 +21,168 @@
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SGridPanel.h"
 #include "Widgets/Layout/SScrollBar.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
+#include "Widgets/SLeafWidget.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
 #include "Widgets/Text/STextBlock.h"
+#include "Rendering/DrawElements.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Input/HittestGrid.h"
+#include "Misc/AutomationTest.h"
+#include "Types/PaintArgs.h"
+#include "Widgets/SWindow.h"
+#endif
 
 #define LOCTEXT_NAMESPACE "BlueprintScriptEditor"
 
 namespace BlueprintScript
 {
-    class SCodeBox final : public SMultiLineEditableText
+    class SCodeGutter final : public SLeafWidget
     {
     public:
-        float ScrollY() const { return SlateEditableTextLayout.GetScrollOffset().Y; }
+        SLATE_BEGIN_ARGS(SCodeGutter) {}
+            SLATE_ARGUMENT(FSlateFontInfo, Font)
+            SLATE_ARGUMENT(TSharedPtr<FSlateTextLayout>, Layout)
+            SLATE_ARGUMENT(const FScriptFolds*, Folds)
+            SLATE_EVENT(TDelegate<FReply(int32)>, OnToggleFold)
+        SLATE_END_ARGS()
+
+        void Construct(const FArguments& Args)
+        {
+            Font = Args._Font;
+            Layout = Args._Layout;
+            Folds = Args._Folds;
+            OnToggleFold = Args._OnToggleFold;
+            SetClipping(EWidgetClipping::ClipToBounds);
+            ForceVolatile(true);
+        }
+
+        virtual FVector2D ComputeDesiredSize(float) const override
+        {
+            const auto Measure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+            return FVector2D(LeftPadding + Measure->Measure(TEXT("0000"), Font).X +
+                ArrowGap + Measure->Measure(TEXT("▼"), Font).X + RightPadding, 0);
+        }
+
+        virtual int32 OnPaint(const FPaintArgs&, const FGeometry& Geometry, const FSlateRect&,
+            FSlateWindowElementList& Elements, int32 Layer, const FWidgetStyle& Style, bool) const override
+        {
+            const auto& Lines = Layout->GetLineViews();
+            const float Scale = Layout->GetScale();
+            const float Offset = Layout->GetVerticalDisplayOffset();
+            const float Bottom = Geometry.GetLocalSize().Y * Scale;
+            const auto Measure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+            const float ArrowX = Geometry.GetLocalSize().X - RightPadding - Measure->Measure(TEXT("▼"), Font).X;
+            const float FontHeight = Measure->GetMaxCharacterHeight(Font, Scale);
+            const FLinearColor Color = Style.GetColorAndOpacityTint() * FLinearColor(0.30f, 0.36f, 0.44f);
+            for (int32 Index = FirstLineAfter(0); Index < Lines.Num(); ++Index)
+            {
+                const auto& Line = Lines[Index];
+                if (Line.OffsetY + Offset >= Bottom) break;
+                if (!Folds->Rows.IsValidIndex(Line.ModelIndex)) continue;
+                const int32 SourceLine = Folds->Rows[Line.ModelIndex];
+                const float Y = (Line.OffsetY + Offset + (Line.TextHeight - FontHeight) * 0.5f) / Scale;
+                auto Draw = [&](float X, const FString& Text)
+                {
+                    FSlateDrawElement::MakeText(Elements, Layer,
+                        Geometry.ToPaintGeometry(FVector2D(Geometry.GetLocalSize().X - X, Line.Size.Y / Scale),
+                            FSlateLayoutTransform(FVector2D(X, Y))),
+                        Text, Font, ESlateDrawEffect::None, Color);
+                };
+                const FString Number = FString::FromInt(SourceLine + 1);
+                Draw(ArrowX - ArrowGap - Measure->Measure(Number, Font).X, Number);
+                if (Folds->Ends.Contains(SourceLine))
+                    Draw(ArrowX, Folds->Closed.Contains(SourceLine) ? TEXT("▶") : TEXT("▼"));
+            }
+            return Layer;
+        }
+
+        virtual FReply OnMouseButtonDown(const FGeometry& Geometry, const FPointerEvent& Event) override
+        {
+            if (Event.GetEffectingButton() != EKeys::LeftMouseButton) return FReply::Unhandled();
+            const float Y = Geometry.AbsoluteToLocal(Event.GetScreenSpacePosition()).Y * Layout->GetScale();
+            const auto& Lines = Layout->GetLineViews();
+            const int32 Index = FirstLineAfter(Y);
+            if (Lines.IsValidIndex(Index) && Y >= Lines[Index].OffsetY + Layout->GetVerticalDisplayOffset() &&
+                Folds->Rows.IsValidIndex(Lines[Index].ModelIndex))
+            {
+                const int32 SourceLine = Folds->Rows[Lines[Index].ModelIndex];
+                if (Folds->Ends.Contains(SourceLine) && OnToggleFold.IsBound()) return OnToggleFold.Execute(SourceLine);
+            }
+            return FReply::Unhandled();
+        }
+
+    private:
+        int32 FirstLineAfter(float Y) const
+        {
+            return Algo::UpperBoundBy(Layout->GetLineViews(), Y - Layout->GetVerticalDisplayOffset(),
+                &FTextLayout::FLineView::GetBottomOffset);
+        }
+
+        static constexpr float LeftPadding = 4;
+        static constexpr float RightPadding = 6;
+        static constexpr float ArrowGap = 4;
+        FSlateFontInfo Font;
+        TSharedPtr<FSlateTextLayout> Layout;
+        const FScriptFolds* Folds = nullptr;
+        TDelegate<FReply(int32)> OnToggleFold;
     };
+
+#if WITH_DEV_AUTOMATION_TESTS
+    IMPLEMENT_SIMPLE_AUTOMATION_TEST(FScriptGutterTest, "BlueprintScript.P2.ScriptGutter",
+        EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+    bool FScriptGutterTest::RunTest(const FString&)
+    {
+        FString Source = TEXT("class Sample {\n");
+        for (int32 Index = 0; Index < 120; ++Index) Source += TEXT("\t// 中文注释\n");
+        Source += TEXT("\tlast() {\n\t\treturn 1;\n\t}\n}");
+        FScriptFolds Folds;
+        Folds.Parse(Source);
+        Folds.SetDepth(1);
+        Folds.Project(Source);
+
+        const auto Font = FCoreStyle::GetDefaultFontStyle(TEXT("Mono"), 11);
+        auto Window = SNew(SWindow).ClientSize(FVector2D(360, 96));
+        auto Layout = FSlateTextLayout::Create(&Window.Get(), FTextBlockStyle().SetFont(Font));
+        FScriptHighlight Highlight;
+        Highlight.SetText(Folds.View, Layout.Get());
+        constexpr float Scale = 1.25f;
+        Layout->SetScale(Scale);
+        Layout->SetVisibleSize(FVector2f(300, 96));
+        Layout->UpdateIfNeeded();
+        constexpr int32 TailLine = 121;
+        const int32 TailRow = Folds.Rows.IndexOfByKey(TailLine);
+        if (!TestTrue(TEXT("The late method is a collapsed row"), Folds.Closed.Contains(TailLine) &&
+            Layout->GetLineViews().IsValidIndex(TailRow))) return false;
+
+        int32 ClickedLine = INDEX_NONE;
+        auto Gutter = SNew(SCodeGutter).Font(Font).Layout(Layout).Folds(&Folds)
+            .OnToggleFold_Lambda([&](int32 Line) { ClickedLine = Line; return FReply::Handled(); });
+        const float Top = Layout->GetLineViews()[TailRow].OffsetY / Scale;
+        Layout->SetUnscaledScrollOffset(FVector2f(40, Top - 40));
+        Layout->UpdateIfNeeded();
+        const FGeometry Geometry = FGeometry::MakeRoot(FVector2D(64, 96), FSlateLayoutTransform(Scale));
+        FSlateWindowElementList Elements(Window);
+        FHittestGrid Grid;
+        Gutter->OnPaint(FPaintArgs(nullptr, Grid, FVector2D::ZeroVector, 0, 0), Geometry,
+            Geometry.GetLayoutBoundingRect(), Elements, 0, FWidgetStyle(), true);
+        const auto& Labels = Elements.GetUncachedDrawElements().Get<static_cast<uint8>(EElementType::ET_Text)>();
+        TestTrue(TEXT("Draw the original line number beyond row 120"), Labels.ContainsByPredicate(
+            [](const FSlateTextElement& Label) { return FCString::Strcmp(Label.GetText(), TEXT("122")) == 0; }));
+        TestTrue(TEXT("Draw the collapsed arrow in the scrolled viewport"), Labels.ContainsByPredicate(
+            [](const FSlateTextElement& Label) { return FCString::Strcmp(Label.GetText(), TEXT("▶")) == 0; }));
+        const FVector2D Click = Geometry.LocalToAbsolute(FVector2D(53, 42));
+        const FPointerEvent Mouse(0, Click, Click, TSet<FKey>{EKeys::LeftMouseButton}, EKeys::LeftMouseButton, 0, {});
+        TestTrue(TEXT("The arrow accepts a left click after scrolling"), Gutter->OnMouseButtonDown(Geometry, Mouse).IsEventHandled());
+        TestEqual(TEXT("Click resolves the same source line as the label"), ClickedLine, TailLine);
+        return !HasAnyErrors();
+    }
+#endif
 
     struct FScriptSession
     {
@@ -188,7 +337,6 @@ namespace BlueprintScript
         TGuardValue<bool> Guard(bProjecting,true);
         Folds.Project(Document->Text);
         Code->SetText(FText::FromString(Folds.View));
-        NumberLines();
     }
 
     FReply SScriptEditor::SetFoldDepth(int32 Depth)
@@ -223,9 +371,17 @@ namespace BlueprintScript
         auto Horizontal = SNew(SScrollBar).Orientation(Orient_Horizontal);
         auto Vertical = SNew(SScrollBar).Orientation(Orient_Vertical);
         const auto Mono = FCoreStyle::GetDefaultFontStyle(TEXT("Mono"), 11);
-        auto Box = SNew(SCodeBox)
+        const auto CodeLayout = MakeShared<TWeakPtr<FSlateTextLayout>>();
+        auto Box = SNew(SMultiLineEditableText)
             .Font(Mono)
             .Marshaller(MakeShared<FScriptHighlight>())
+            .CreateSlateTextLayout(FCreateSlateTextLayout::CreateLambda(
+                [CodeLayout](SWidget* Owner, const FTextBlockStyle& Style)
+                {
+                    auto Layout = FSlateTextLayout::Create(Owner, Style);
+                    if (!CodeLayout->IsValid()) *CodeLayout = Layout;
+                    return Layout;
+                }))
             .AutoWrapText(false)
             .RevertTextOnEscape(false)
             .ClearKeyboardFocusOnCommit(false)
@@ -323,38 +479,18 @@ namespace BlueprintScript
                     ]
                     + SVerticalBox::Slot().FillHeight(1)
                     [
-                    SNew(SHorizontalBox)
+                    SNew(SGridPanel)
+                    .FillColumn(1, 1)
+                    .FillRow(0, 1)
                     .Visibility_Lambda([this] { return bMethodsOnly ? EVisibility::Collapsed : EVisibility::Visible; })
-                    + SHorizontalBox::Slot().AutoWidth()
+                    + SGridPanel::Slot(0, 0).Layer(1)
                     [
-                        SNew(SBorder).BorderImage(FAppStyle::GetBrush("NoBorder"))
-                        .Padding(4,0,6,0).Clipping(EWidgetClipping::ClipToBounds)
-                        .VAlign(VAlign_Top).HAlign(HAlign_Right)
-                        .OnMouseButtonDown_Lambda([this,Box,Mono](const FGeometry& Geometry,const FPointerEvent& Event)
-                        {
-                            if (Event.GetEffectingButton() != EKeys::LeftMouseButton) return FReply::Unhandled();
-                            const float Y = Geometry.AbsoluteToLocal(Event.GetScreenSpacePosition()).Y + Box->ScrollY();
-                            const float Height = FSlateApplication::Get().GetRenderer()->GetFontMeasureService()->GetMaxCharacterHeight(Mono);
-                            const int32 Row = FMath::FloorToInt(Y / FMath::Max(Height,1.f));
-                            if (Folds.Rows.IsValidIndex(Row) && Folds.Ends.Contains(Folds.Rows[Row])) return ToggleFold(Folds.Rows[Row]);
-                            return FReply::Unhandled();
-                        })
-                        [
-                            SAssignNew(Numbers, STextBlock).Font(Mono)
-                            .Justification(ETextJustify::Right)
-                            .ColorAndOpacity(FLinearColor(0.30f, 0.36f, 0.44f))
-                            .RenderTransform_Lambda([Box]() -> TOptional<FSlateRenderTransform> {
-                                return FSlateRenderTransform(FVector2f(0, -Box->ScrollY()));
-                            })
-                        ]
+                        SNew(SCodeGutter).Font(Mono).Layout(CodeLayout->Pin()).Folds(&Folds)
+                        .OnToggleFold(this, &SScriptEditor::ToggleFold)
                     ]
-                    + SHorizontalBox::Slot().FillWidth(1)
-                    [
-                        SNew(SVerticalBox)
-                        + SVerticalBox::Slot().FillHeight(1)[Box]
-                        + SVerticalBox::Slot().AutoHeight()[Horizontal]
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth()[Vertical]
+                    + SGridPanel::Slot(1, 0)[Box]
+                    + SGridPanel::Slot(2, 0)[Vertical]
+                    + SGridPanel::Slot(1, 1)[Horizontal]
                     ]
                 ]
             ]
@@ -423,8 +559,8 @@ namespace BlueprintScript
         Hit = INDEX_NONE;
         Search->SetText(FText::GetEmpty());
         Code->SetIsReadOnly(!Document->bLoaded);
-        Folds.Parse(Document->Text);
-        SetFoldDepth(1);
+        Folds.Reset(Document->Text);
+        RenderFolds();
         BuildMethods();
     }
 
@@ -510,19 +646,6 @@ namespace BlueprintScript
             return;
         }
         if (!Input.Equals(Folds.View,ESearchCase::CaseSensitive)) RenderFolds();
-        NumberLines();
-    }
-
-    void SScriptEditor::NumberLines()
-    {
-        FString Labels;
-        for (int32 Line : Folds.Rows)
-        {
-            if (!Labels.IsEmpty()) Labels.AppendChar('\n');
-            Labels += FString::Printf(TEXT("%4d "),Line+1);
-            Labels += !Folds.Ends.Contains(Line) ? TEXT(" ") : Folds.Closed.Contains(Line) ? TEXT("▶") : TEXT("▼");
-        }
-        Numbers->SetText(FText::FromString(Labels));
     }
 
     FText SScriptEditor::Status() const

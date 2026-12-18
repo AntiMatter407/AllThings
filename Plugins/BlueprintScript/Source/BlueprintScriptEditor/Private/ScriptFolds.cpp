@@ -59,6 +59,18 @@ namespace BlueprintScript
         }
     }
 
+    void FScriptFolds::Reset(const FString& Source)
+    {
+        Parse(Source);
+        SetDepth(1);
+
+        TArray<FString> Lines;
+        Source.ParseIntoArrayLines(Lines, false);
+        for (const auto& Fold : Ends)
+            if (Lines.IsValidIndex(Fold.Key) && Lines[Fold.Key].TrimStart().StartsWith(TEXT("@BS.GraphData(")))
+                Closed.Add(Fold.Key);
+    }
+
     void FScriptFolds::SetDepth(int32 Depth)
     {
         Closed.Reset();

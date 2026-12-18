@@ -5,6 +5,7 @@
 #include "Kismet2/KismetEditorUtilities.h"
 #include "ScriptVariables.h"
 #include "ScriptFunctions.h"
+#include "ScriptGraphs.h"
 #include "ScriptComponents.h"
 #include <charconv>
 #include "Engine/BlueprintGeneratedClass.h"
@@ -182,12 +183,23 @@ namespace BlueprintScript
             return 0;
         }
 
+        static FString WithoutGraphData(const FString& Body)
+        {
+            const int32 Begin = Body.Find(TEXT("\n@BS.GraphData({\n"), ESearchCase::CaseSensitive);
+            if (Begin == INDEX_NONE) return Body;
+            const int32 End = Body.Find(TEXT("\nexport default class "), ESearchCase::CaseSensitive, ESearchDir::FromStart, Begin);
+            return End == INDEX_NONE ? Body : Body.Left(Begin) + Body.Mid(End);
+        }
+
         static FString Describe(const UBlueprint& BP, const FString& Name, TMap<int32, FFieldLine>& Fields)
         {
             TArray<FString> Lines;
             auto Targets = Collect(BP);
             const FString Metadata = Decorator(Targets, {});
             Metadata.ParseIntoArrayLines(Lines,false);
+            TArray<FString> GraphLines;
+            GraphDataSource(BP).ParseIntoArrayLines(GraphLines,false);
+            Lines.Append(GraphLines);
             FString ParentType = TEXT("UE.") + BP.ParentClass->GetName();
             if (auto* ParentBP = Cast<UBlueprint>(BP.ParentClass->ClassGeneratedBy))
             {
@@ -351,7 +363,7 @@ namespace BlueprintScript
         {
             Source = ActorSource(BP,Name);
             if (Source.Contains(TEXT("@BS.Component(")) || Source.Contains(TEXT("@BS.RootComponent(")) ||
-                Source.Contains(TEXT("overrides:")))
+                Source.Contains(TEXT("overrides:")) || Source.Contains(TEXT("@BS.GraphData(")))
             {
                 TMap<int32,ActorFields::FFieldLine> Fields;
                 TSharedPtr<FJsonObject> Patch;
@@ -415,7 +427,7 @@ namespace BlueprintScript
 
     static bool ImportLocal(UBlueprint& BP, FScriptDocument& Doc, const FString& Before, FString& After, bool& Changed)
     {
-        if (!SyncActor(BP,Doc,EActorTransfer::Load)) return false;
+        if (!SyncActor(BP,Doc,EActorTransfer::Load,Before.IsEmpty())) return false;
         const FString Name = FPaths::GetBaseFilename(Doc.Path);
         After = ActorSource(BP,Name);
         Changed = !Before.Equals(After,ESearchCase::CaseSensitive);
@@ -512,7 +524,7 @@ namespace BlueprintScript
         }
     }
 
-    bool SyncActor(UBlueprint& BP, FScriptDocument& Doc, EActorTransfer Direction)
+    bool SyncActor(UBlueprint& BP, FScriptDocument& Doc, EActorTransfer Direction, bool KeepBlueprintGraphs)
     {
         using namespace ActorFields;
         if (!IsActorScript(BP) || !Doc.bLoaded || Doc.bConflict || Doc.Dirty() || Doc.Path != BoundPath(BP)) return false;
@@ -568,18 +580,22 @@ namespace BlueprintScript
             return true;
         };
         if (Direction == EActorTransfer::Export || Direction == EActorTransfer::PreviewExport) return Export(Current);
+        bool bKeepBlueprintGraphs = KeepBlueprintGraphs;
         if (Direction == EActorTransfer::Compare && !Doc.SyncedBody.IsEmpty() &&
             !Current.Equals(Doc.SyncedBody,ESearchCase::CaseSensitive))
         {
             TSharedPtr<FJsonObject> Check;
             if (!PlanSource(BP,Doc.SyncedBody,Doc.Text,true,Check,Doc.Problem) ||
                 Check->GetBoolField(TEXT("structure")) || Check->GetBoolField(TEXT("graphChanged")) ||
-                Check->HasField(TEXT("overrides")) ||
-                !Check->GetStringField(TEXT("body")).Equals(Doc.SyncedBody,ESearchCase::CaseSensitive)) return Reject();
-            return Export(Current);
+                Check->GetBoolField(TEXT("graphDataChanges"))) return Reject();
+            if (!Check->HasField(TEXT("overrides")) &&
+                Check->GetStringField(TEXT("body")).Equals(Doc.SyncedBody,ESearchCase::CaseSensitive)) return Export(Current);
+            // Compilation may refresh graph references while the script edits a default value.
+            bKeepBlueprintGraphs = WithoutGraphData(Current).Equals(WithoutGraphData(Doc.SyncedBody), ESearchCase::CaseSensitive);
+            if (!bKeepBlueprintGraphs) return Reject();
         }
         TSharedPtr<FJsonObject> Plan;
-        if (!PlanSource(BP,Current,InputSource,true,Plan,Doc.Problem)) return false;
+        if (!PlanSource(BP,Current,InputSource,true,Plan,Doc.Problem,false,bKeepBlueprintGraphs)) return false;
         if (Plan->GetBoolField(TEXT("graphChanged")))
         {
             if (!ApplyComponents(BP,Plan->GetArrayField(TEXT("nodes")),Doc.Problem)) return false;
@@ -602,16 +618,42 @@ namespace BlueprintScript
             if (!ApplyScriptFunctions(BP,FunctionRows,RemovedFunctions,
                 Doc.SyncedBody.IsEmpty() || Doc.SyncedBody.Equals(Current,ESearchCase::CaseSensitive),Doc.Problem)) return false;
             TMap<int32,FFieldLine> NewFields;
-            const FString Next = Describe(BP,Name,NewFields);
+            FString Next = Describe(BP,Name,NewFields);
             TSharedPtr<FJsonObject> Check;
-            const FString Normalized = Plan->GetStringField(TEXT("normalized"));
-            if (!PlanSource(BP,Next,Normalized,true,Check,Doc.Problem) ||
-                Check->GetBoolField(TEXT("functionChanges")) || Check->GetBoolField(TEXT("graphChanged")))
-                return Reject();
+            FString Normalized = Plan->GetStringField(TEXT("normalized"));
+            if (Plan->GetBoolField(TEXT("graphDataChanges")))
+            {
+                if (!PlanSource(BP,Next,Normalized,true,Check,Doc.Problem) ||
+                    !Check->GetBoolField(TEXT("graphDataChanges")) ||
+                    !ApplyScriptGraphs(BP,Check->GetArrayField(TEXT("graphs")),Doc.Problem)) return Reject();
+                Next = Describe(BP,Name,NewFields);
+                if (!PlanSource(BP,Next,Normalized,false,Check,Doc.Problem)) return Reject();
+                Normalized = Check->GetStringField(TEXT("source"));
+            }
+            else
+            {
+                if (!PlanSource(BP,Next,Normalized,false,Check,Doc.Problem)) return Reject();
+                Normalized = Check->GetStringField(TEXT("source"));
+            }
             Doc.RenameInput = Doc.Text;
             Doc.RenameOutput = Normalized;
             RememberVariables(BP);
             RememberFunctions(BP,&FunctionRows,&RemovedFunctions);
+            if (!SyncActor(BP,Doc,EActorTransfer::Load)) return false;
+            return Direction!=EActorTransfer::Compare || SyncActor(BP,Doc,EActorTransfer::Export);
+        }
+        if (Plan->GetBoolField(TEXT("graphDataChanges")))
+        {
+            const FString Normalized = Plan->GetStringField(TEXT("normalized"));
+            if (!ApplyScriptGraphs(BP,Plan->GetArrayField(TEXT("graphs")),Doc.Problem)) return false;
+            TMap<int32,FFieldLine> NewFields;
+            const FString Next = Describe(BP,Name,NewFields);
+            TSharedPtr<FJsonObject> Check;
+            if (!PlanSource(BP,Next,Normalized,false,Check,Doc.Problem)) return Reject();
+            Doc.RenameInput = Doc.Text;
+            Doc.RenameOutput = Check->GetStringField(TEXT("source"));
+            RememberVariables(BP);
+            RememberFunctions(BP);
             if (!SyncActor(BP,Doc,EActorTransfer::Load)) return false;
             return Direction!=EActorTransfer::Compare || SyncActor(BP,Doc,EActorTransfer::Export);
         }

@@ -1,27 +1,11 @@
 import * as UE from "ue";
 import { BS } from "blueprintscript";
 
-@BS.Blueprint({
-	overrides: {
-		"components": {
-			"Plane": {
-				"RelativeLocation": {
-					"X": 77
-				},
-				"RelativeRotation": {
-					"Roll": -5.0888874903416262e-14
-				}
-			},
-			"Cube": {
-				"RelativeLocation": {
-					"X": 190
-				},
-				"bHiddenInGame": true
-			}
-		}
-	}
-})
+@BS.Blueprint()
 export default class BP_P1_Script extends UE.Actor implements UE.BlueprintScriptProbe {
+	// 运行时探针使用蓝图上已有的接口入口。
+	declare ProbeInteract: UE.BlueprintScriptProbe["ProbeInteract"];
+
 	@BS.Property()
 	Speed: BS.int32 = 160;
 
@@ -37,11 +21,29 @@ export default class BP_P1_Script extends UE.Actor implements UE.BlueprintScript
 	}
 
 	@BS.RootComponent()
-	StaticMesh!: UE.StaticMeshComponent;
+	StaticMesh = {
+		Type: UE.StaticMeshComponent,
+	};
 
-	@BS.Component({ attachTo: "StaticMesh" })
-	Plane!: UE.StaticMeshComponent;
+	@BS.Component()
+	Plane = {
+		Type: UE.StaticMeshComponent,
+		AttachTo: this.StaticMesh,
+		RelativeLocation: {
+			X: 77,
+		},
+		RelativeRotation: {
+			Roll: -5.0888874903416262e-14,
+		},
+	};
 
-	@BS.Component({ attachTo: "StaticMesh" })
-	Cube!: UE.StaticMeshComponent;
+	@BS.Component()
+	Cube = {
+		Type: UE.StaticMeshComponent,
+		AttachTo: this.StaticMesh,
+		RelativeLocation: {
+			X: 190,
+		},
+		bHiddenInGame: true,
+	};
 }

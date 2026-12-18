@@ -9,7 +9,6 @@ class FBlueprintEditor;
 class UBlueprint;
 class SEditableTextBox;
 class SMultiLineEditableText;
-class STextBlock;
 class SScrollBox;
 
 namespace BlueprintScript
@@ -47,7 +46,6 @@ namespace BlueprintScript
         void BuildMethods();
         void EditMethod(const FText& Value, int32 Index);
         void Changed(const FText& Text);
-        void NumberLines();
         FText Status() const;
         EActiveTimerReturnType Poll(double, float);
 
@@ -68,7 +66,6 @@ namespace BlueprintScript
         bool bRefreshSearch = false;
         bool bNoMethods = false;
         int32 SelectedMethod = 0;
-        TSharedPtr<STextBlock> Numbers;
         TSharedPtr<SEditableTextBox> Search;
     };
     void BeginScriptSession(TSharedPtr<FBlueprintEditor> Editor);

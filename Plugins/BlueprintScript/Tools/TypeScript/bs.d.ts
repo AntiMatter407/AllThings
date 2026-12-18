@@ -18,6 +18,27 @@ declare module "blueprintscript" {
 		function Parent(type: Function): Owner;
 		const Self: unique symbol;
 		function Blueprint(options?: { overrides?: object }): ClassDecorator;
+		type GraphNode = {
+			type: string;
+			member?: string;
+			owner?: string;
+			pos?: [number, number];
+			defaults?: Record<string, string | number | boolean | null | { object?: string | null; text?: string; value?: string }>;
+			pins?: Record<string, { direction: "in" | "out", type: string }>;
+			state?: "enabled" | "disabled" | "developmentOnly";
+			comment?: string;
+			size?: [number, number];
+			properties?: Record<string, unknown>;
+		};
+		function GraphData(graph: {
+			kind?: "event" | "construction" | "function" | "override" | "interface" | "macro" | "subgraph";
+			name?: string;
+			parent?: string[];
+			owner?: string;
+			schema?: string;
+			nodes: string | Record<string, GraphNode>;
+			links?: Record<string, string | string[]>;
+		}): ClassDecorator & MethodDecorator;
 		function Defaults(owner: Owner, values: object): ClassDecorator;
 		function ComponentDefaults(owner: Owner | typeof Self, name: string, values: object): ClassDecorator;
 		function Property(options?: Options & { renameFrom?: string }): PropertyDecorator;

@@ -1,6 +1,7 @@
 #include "ScriptVariables.h"
 #include "ScriptValues.h"
 #include "ScriptFunctions.h"
+#include "ScriptGraphs.h"
 #include "Engine/Blueprint.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
@@ -54,7 +55,7 @@ namespace BlueprintScript
             return Map;
         }
         static bool Parse(UBlueprint* BP, const FString& Current, const FString& Desired, bool Load,
-            TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh=false)
+            TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh=false, bool KeepBlueprintGraphs=false)
         {
             const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BlueprintScript"));
             if (!Plugin)
@@ -94,9 +95,14 @@ namespace BlueprintScript
             }
             Request->SetStringField(TEXT("desired"),Desired);
             Request->SetBoolField(TEXT("load"),Load);
+            if (KeepBlueprintGraphs) Request->SetBoolField(TEXT("keepBlueprintGraphs"),true);
             if (BP) Request->SetObjectField(TEXT("ids"),Names(*BP,false));
             else Request->SetBoolField(TEXT("declaration"),true);
-            if (BP) AddFunctionState(*BP,*Request);
+            if (BP)
+            {
+                AddFunctionState(*BP,*Request);
+                Request->SetArrayField(TEXT("graphs"),CaptureGraphData(*BP));
+            }
             const FString Last = BP ? BP->GetOutermost()->GetMetaData().GetValue(BP,Key) : FString();
             TSharedPtr<FJsonObject> Previous;
             if (!Last.IsEmpty() && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Last),Previous))
@@ -142,9 +148,9 @@ namespace BlueprintScript
     }
 
     bool PlanSource(UBlueprint& BP, const FString& Current, const FString& Desired, bool Load,
-        TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh)
+        TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh, bool KeepBlueprintGraphs)
     {
-        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem,Fresh);
+        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem,Fresh,KeepBlueprintGraphs);
     }
 
     bool ReadBlueprintDeclaration(const FString& Source, TSharedPtr<FJsonObject>& Result, FText& Problem)

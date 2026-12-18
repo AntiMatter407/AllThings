@@ -36,8 +36,8 @@ node compiler.cjs ../../../../Scripts/BlueprintScriptTests/BP_P1_Script.ts
 
 | 蓝图 | 脚本示例 |
 |---|---|
-| [BP_ActorFeatureShowcase](../../Content/BlueprintScriptExamples/BP_ActorFeatureShowcase.uasset) | `DistanceForSteps` 和 `SetMeshHidden` 演示有返回值和无返回值的蓝图函数。`this.Speed`、`this.Mesh` 和 `this.clampSteps()` 演示本类引用；组件树为 `Root → Mesh → Marker`，`Marker` 的挂接项指定 `Grip`。`ReceiveBeginPlay` 演示 C++ 事件覆写，`ProbeInteract` 和 `interactWith` 演示接口实现与引用。[父脚本](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts) |
-| [BP_ActorFeatureChild](../../Content/BlueprintScriptExamples/BP_ActorFeatureChild.uasset) | 覆盖 C++ 的 `InitialLifeSpan`、父蓝图的 `Speed` 和两个继承组件的默认值。`ChildAnchor` 挂到父蓝图的 `Mesh`，`previewStep` 引用本类组件、继承组件、变量和父类函数。子类覆写父类自定义事件 `OnProbeReset` 并调用父实现。[子脚本](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts) |
+| [BP_ActorFeatureShowcase](../../Content/BlueprintScriptExamples/BP_ActorFeatureShowcase.uasset) | `DistanceForSteps` 根据移动开关、速度和步数返回距离。`SetMeshHidden` 操作 `Mesh` 组件。`ReceiveBeginPlay` 调用父实现后触发 `OnProbeReset`，将 `interactionCount` 清零。接口图 `ProbeInteract` 将输入 `Delta` 累加到该属性并返回结果。`interactWith` 演示从 TS 调用接口。[父脚本](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts) |
+| [BP_ActorFeatureChild](../../Content/BlueprintScriptExamples/BP_ActorFeatureChild.uasset) | 覆盖 C++ 的 `InitialLifeSpan`、父蓝图的 `Speed` 和继承组件的默认值。`ChildAnchor` 挂到父蓝图的 `Root`，`previewStep` 引用本类组件、继承组件、变量和父类函数。子事件 `OnProbeReset` 调用父实现后执行 `ProbeInteract(1)`，子接口图将调用交给父实现。[子脚本](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts) |
 
 从项目根目录执行以下命令可以编译这两个脚本。
 
@@ -49,7 +49,7 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 }
 ```
 
-资产包含函数签名、接口图和示例事件节点。UE 自动从完整 TS 重建这些事件节点，以及将蓝图函数或事件调用分发到 TS 函数体，仍属于后续阶段。当前已有 UFunction 的 UE 运行时分发见手动注册的探针。[ActorProbe.js](Tests/P1/ActorProbe.js)
+这对资产的 `@BS.GraphData` 记录实际运行的事件图、构造脚本、函数图和接口图。UE 对 TS 方法的自动运行时分发属于 P5，现有 UFunction 的脚本分发机制可查看手动注册的探针。[ActorProbe.js](Tests/P1/ActorProbe.js)
 
 ## 蓝图编辑
 
@@ -70,7 +70,7 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 .\Tools\ExportBlueprintScript.ps1 -Directory .\Content\BlueprintScriptTests -CreateMissing -Apply
 ```
 
-单个目标允许创建缺失脚本。目录递归处理普通蓝图，默认只更新已有脚本，`-CreateMissing` 才补建。按当前根目录和后缀定位。按 AST 定位手写声明，无法安全匹配时报告冲突。仅覆盖现有 Actor/Object 导出器支持的字段，不反编译事件图。
+单个目标允许创建缺失脚本。目录递归处理普通蓝图，默认只更新已有脚本，`-CreateMissing` 才补建。按当前根目录和后缀定位。按 AST 定位手写声明，无法安全匹配时报告冲突。蓝图节点数据写入 `@BS.GraphData`，已有的手写 TS 方法正文按原文保留。
 
 已有文件变更前备份至 `Saved/BlueprintScript/Backups/<批次>/`。批量写入逐个完成，失败时已写文件不会自动回滚。导出不会保存蓝图，也不会读取编辑器未保存的修改。
 
@@ -90,7 +90,7 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 
 按项目根目录和后缀反推包名。例如 `Scripts/Character/BP_Pawn_Script.ts` 对应 `/Game/Character/BP_Pawn`，文件路径决定资产名。目录递归扫描 .ts，忽略 .d.ts。补建模式跳过不符合绑定规则的辅助文件。需要 Node.js 与插件 TypeScript 依赖。
 
-创建支持普通蓝图、已加载的原生父类和接口、相对默认导入的父脚本、本地组件、标量字段与覆盖，以及 `@BS.Function()` 函数图签名。父脚本必须已绑定现存蓝图，或与子脚本在同一批次。组件按挂接依赖排序，组件蓝图类型需先编译。找不到父类、循环继承、接口或组件不受支持时拒绝写入。普通 TS 方法保留在脚本中，不能据此重建蓝图事件图。缺失 TS 时从蓝图只能恢复已支持的反射数据，无法恢复丢失的手写方法与注释。
+创建支持普通蓝图、已加载的原生父类和接口、相对默认导入的父脚本、本地组件、标量字段与覆盖，以及 `@BS.Function()` 函数图签名。父脚本必须已绑定现存蓝图，或与子脚本在同一批次。组件按挂接依赖排序，组件蓝图类型需先编译。类、组件及成员准备完成后，从 `@BS.GraphData` 恢复受支持的图及连线。缺少原始脚本和源码快照时，可从蓝图导出反射数据和图数据。已有手写代码及注释依赖原脚本或源码快照。
 
 写入前使用独立 UnrealEditor-Cmd 进程预检，再按父类优先的顺序保存。原资产备份在 Saved/BlueprintScript/Backups。写入阶段中途失败不会撤销已保存的资产。
 
@@ -102,15 +102,15 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 
 脚本使用一个 `@BS.Blueprint()` 类，按 `@BS.Property()` 定位本地变量，允许变量与方法交错。无需生成区域标记、GUID 或摘要。
 
-源码视图默认展开一级。点击行号旁的箭头可折叠或展开多行代码块。工具栏的单个按钮在当前存在折叠代码时显示“全展开”，全部展开后显示“全折叠”。折叠保留原始行号，保存时写入完整源码。要替换跨越折叠标记的文本，请先展开相关代码块。
+源码视图默认展开一级，`@BS.GraphData` 默认折叠。点击行号旁的箭头可展开每张图的节点数据。工具栏的单个按钮在当前存在折叠代码时显示“全展开”，全部展开后显示“全折叠”。折叠保留原始行号，保存时写入完整源码。要替换跨越折叠标记的文本，请先展开相关代码块。
 
 勾选“仅脚本内容”可筛选本文件声明的反射方法。Ctrl+F 聚焦搜索框，↑ 和 ↓ 循环切换结果，也可使用 Shift+F3 和 F3。源码视图搜索隐藏行时自动展开命中的代码块。生成的组件声明按蓝图组件树从父到子排列，变量按蓝图声明顺序排列，省略继承清单和默认值。
 
-本类变量取类型默认值时只保留声明，例如 `Speed!: BS.int32;`。继承变量的差异逐项写入 `overrides.properties`。如果父类的 `Speed` 为 160，子类设为 0，子类脚本会明确记录 `"Speed": 0`。组件差异写入 `overrides.components` 下对应组件。相对位置、旋转和缩放在组件内分组，每个变化轴各占一行。[完整覆盖示例](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts)
+本类变量取类型默认值时只保留声明，例如 `@BS.Property() Speed!: BS.int32;`。继承覆盖也直接声明在类体里。如果父类的 `Speed` 为 160，子类设为 0，则写 `@BS.Override() override Speed: BS.float = 0;`。继承组件的覆盖放在对应组件成员的对象表中。相对位置、旋转和缩放分别分组，每个变化轴各占一行。[完整覆盖示例](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts)
 
-先编译并保存父蓝图，再加载子类。父脚本导入以绑定路径为准，继承值来自已编译父类。旧单行覆盖仍可加载，无注释的紧凑覆盖块在蓝图保存或反向导出时展开。
+先编译并保存父蓝图，再加载子类。父脚本导入以绑定路径为准，继承值来自已编译父类。旧脚本的集中 `overrides` 仍可加载，同一文件迁移时将该块中的值移到对应成员声明。
 
-父蓝图添加的组件允许子类编辑时，可直接在子脚本中首次覆盖，例如设置继承组件的 `"bHiddenInGame": true`。保存脚本后，插件为子类创建独立模板。删除单个覆盖项会恢复对应的继承值。模板与父层一致时，插件移除本层覆盖记录。删除最后一个覆盖项后改回 `@BS.Blueprint()`。
+父蓝图添加的组件允许子类编辑时，可在子脚本中写 `@BS.Override() override Mesh = { bHiddenInGame: true };`。保存脚本后，插件为子类创建独立模板。删除单个覆盖项会恢复对应的继承值，删除覆盖成员会恢复该成员的全部继承值。
 
 首次生成使用 Tab 缩进。已有脚本允许手写排版。同值的 `0.30` 和 `0.3` 不触发格式化。
 
@@ -136,25 +136,31 @@ UE 的 VarGuid 和上次名称映射只在蓝图内部使用。反向导出会�
 
 用 `@BS.Function({ category: "Movement" })` 声明函数图。参数和返回值需要显式类型，支持 `BS.int32`、`BS.float`、`number` 和 `boolean`，返回值也可以是 `void`。脚本可新增、删除和改名已托管的函数图。改名时可以在装饰器上填写 `renameFrom: "旧名"`。同步签名和图身份后，TS 函数体由编译器保留在 JS 中，UE 的自动运行时调用由 P5 接入。[函数示例](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts)
 
+`@BS.GraphData` 保存与 UE 蓝图节点复制格式相同的文本。`Begin Object` 记录节点类和名称，`NodePosX`、`NodePosY` 记录位置，`CustomProperties Pin` 记录类型、默认值和 `LinkedTo` 连线。函数图、覆写函数图和接口函数图跟随对应的方法声明，`EventGraph` 和 `UserConstructionScript` 跟随蓝图类声明。保存蓝图会更新相应的图数据。加载含图数据的脚本时，插件使用所记录的节点和连线恢复蓝图。普通 TS 方法体与图节点之间的自动转换属于后续工作。[图数据示例](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts)
+
 ## P4 组件双向编辑
 
 本类创建的组件用字段声明，脚本只记录本层新增的节点。可在脚本或蓝图中增删、改名、换型和修改挂接。示例中的 Pivot 是本类根节点。
 
 ```ts
 @BS.RootComponent()
-Pivot!: UE.SceneComponent;
+Pivot = { Type: UE.SceneComponent };
 
-@BS.Component({ attachTo: "Pivot" })
-Mesh!: UE.StaticMeshComponent;
+@BS.Component()
+Mesh = { Type: UE.StaticMeshComponent, AttachTo: this.Pivot };
 
-@BS.Component({ attachTo: "Mesh", socket: "Grip" })
-Handle!: UE.SceneComponent;
+@BS.Component()
+Handle = {
+    Type: UE.SceneComponent,
+    AttachTo: this.Mesh,
+    Socket: "Grip"
+};
 ```
 
 - **新增与删除**　场景组件指定一个本类根或挂接目标。非场景组件用 `@BS.Component()`，无需挂接。删除声明前先处理其子节点和引用。脚本与蓝图的先后书写顺序可以不同，组件不能形成环。
-- **改名**　单个同类型节点改名可自动识别。多处变化或改名同时换型时在目标装饰器上加 `renameFrom: "旧名"`。同步使用蓝图内部 GUID，脚本不保存 ID。反向写回时更新本类直接的 this 引用和 attachTo，保留其余源码。
-- **换型**　修改 UE 字段类型。换型保留节点身份和共同基类的可编辑非默认属性，例如相对位置。原类型独有的字段不迁移，换型前请备份。蓝图定义的组件还需提供生成类路径，例如 `@BS.Component({ attachTo: "Pivot", classPath: "/Game/Parts/BP_Grip.BP_Grip_C" })` 对应 `UE.BP_Grip_C`。类型需已存在，独立 TS 编译需有项目类型声明。
-- **继承**　C++ 默认子对象使用实际子对象名，父蓝图节点使用变量名。子类只声明本类新增组件，通过 attachTo 挂到祖先组件。已继承的根和节点不能在子类重新声明、删改结构或换型。可编辑的继承属性仍使用 Blueprint.overrides.components 保存本层标量差异。改变定义应在所属 C++ 类或声明蓝图进行。
+- **改名**　单个同类型节点改名可自动识别。多处变化或改名同时换型时在目标装饰器上加 `renameFrom: "旧名"`。同步使用蓝图内部 GUID，脚本不保存 ID。反向写回时更新本类直接的 `this` 引用和 `AttachTo`，保留其余源码。
+- **换型**　修改组件表的 `Type`。换型保留节点身份和共同基类的可编辑非默认属性，例如相对位置。原类型独有的字段不迁移，换型前请备份。蓝图定义的组件还需在表中为 `Type: UE.BP_Grip_C` 提供 `ClassPath: "/Game/Parts/BP_Grip.BP_Grip_C"`。类型需已存在，独立 TS 编译需有项目类型声明。
+- **继承**　C++ 默认子对象使用实际子对象名，父蓝图节点使用变量名。子类通过 `AttachTo: this.组件名` 将新增组件挂到祖先组件。继承组件使用 `@BS.Override()` 对象表记录本层可编辑属性。组件结构的改动在其声明类进行。
 - **边界**　脚本的变量结构与组件结构分次修改。引用保护覆盖当前蓝图和已加载子蓝图，离线修改父组件请把依赖脚本放在同一批次。未加载资产、动态引用和跨文件手写代码不自动重构。组件变换等属性仍按现有属性转换范围处理，元数据和任意复杂类型不能从零重建。
 
 ## Actor 成员与组件表
@@ -176,7 +182,7 @@ Handle!: UE.SceneComponent;
 @BS.Function() Attack(): void { this.countHit(); }
 ```
 
-根组件用 `@BS.RootComponent()` 和 Type，不写 AttachTo。蓝图组件可加 ClassPath 指定生成类路径。脚本专有 Field 和 Method 保留在 JS，组件表仅用于资产配置。Override 方法用于声明继承实现，运行时分发尚待 P5。下面的集中覆盖写法用于旧版兼容。
+根组件用 `@BS.RootComponent()` 和 `Type`。蓝图组件可加 `ClassPath` 指定生成类路径。脚本专有 `@BS.Field()` 和 `@BS.Method()` 保留在 JS，组件表用于资产配置。覆写方法使用 `@BS.Override()`，运行时分发尚待 P5。
 
 ## 复杂属性和继承
 
@@ -193,19 +199,20 @@ Handle!: UE.SceneComponent;
 子蓝图只写覆盖。下面的 X 固定为零，Y 和 Z 跟随父类。删除 Scores 后重新继承父数组。孙类按子类的有效值计算差异。
 
 ```ts
-@BS.Blueprint({
-    overrides: {
-        properties: {
-            OffsetValue: {
-                X: 0
-            },
-            Scores: [],
-            TableValue: {},
-            IconValue: null
-        }
-    }
-})
-export default class BP_Child_Script extends BSParent {}
+@BS.Blueprint()
+export default class BP_Child_Script extends BSParent {
+    @BS.Override()
+    override OffsetValue: BS.Vector = { X: 0 };
+
+    @BS.Override()
+    override Scores: BS.int32[] = [];
+
+    @BS.Override()
+    override TableValue: BS.Map<BS.int32> = {};
+
+    @BS.Override()
+    override IconValue: BS.SoftObject = null;
+}
 ```
 
 支持 `string`、`BS.Name`、`BS.SoftObject`（UObject 软引用）、`BS.Vector`、`BS.Rotator`、`BS.LinearColor`。结构体逐字段比较。单层数组和字符串键 Map 支持上述类型与基础标量。Set 支持 string、BS.Name、BS.int32，使用无重复项的数组表示。容器整体替换。自定义结构体、嵌套容器、强对象引用和任意枚举未接入。

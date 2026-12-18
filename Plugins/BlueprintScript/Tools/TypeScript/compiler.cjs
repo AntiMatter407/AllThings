@@ -27,6 +27,7 @@ function fail(node, message) {
 // Only read literal data. Never import the input or evaluate expressions.
 function literal(n) {
     if (ts.isStringLiteralLike(n)) return n.text;
+    if (ts.isNoSubstitutionTemplateLiteral(n)) return n.text;
     if (ts.isNumericLiteral(n)) return Number(n.text);
     if (n.kind === ts.SyntaxKind.TrueKeyword) return true;
     if (n.kind === ts.SyntaxKind.FalseKeyword) return false;
@@ -85,7 +86,7 @@ function describe(file, removed, checker) {
         n.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword));
     const cls = classes[0];
     if (classes.length !== 1 || !cls.name) fail(file, "Expected one named default class");
-    const decorators = annotations(cls, ["Blueprint", "Defaults", "ComponentDefaults"]);
+    const decorators = annotations(cls, ["Blueprint", "Defaults", "ComponentDefaults", "GraphData"]);
     if (decorators.filter(d => d.kind === "Blueprint").length !== 1) fail(cls, "Expected one @BS.Blueprint()");
     const heritage = token => cls.heritageClauses?.find(c => c.token === token)?.types.map(t => t.getText()) || [];
     const parent = heritage(ts.SyntaxKind.ExtendsKeyword)[0];
@@ -96,7 +97,7 @@ function describe(file, removed, checker) {
     for (const member of cls.members) {
         const field = ts.isPropertyDeclaration(member);
         const ds = annotations(member, field ? ["Property", "RootComponent", "Component", "Dispatcher","Field","Override"] :
-            ["Function", "Event", "Override", "Implement", "Bind", "Graph","Method"]);
+            ["Function", "Event", "Override", "Implement", "Bind", "Graph", "GraphData", "Method"]);
         if (ds.some(d=>["Field","Method"].includes(d.kind))) {
             if (ds.length!==1 || ds[0].args.length || member.modifiers.some(m=>m.kind===ts.SyntaxKind.StaticKeyword))
                 fail(member,"Expected script instance member");
@@ -123,13 +124,17 @@ function describe(file, removed, checker) {
             continue;
         }
         if (!ts.isMethodDeclaration(member) || !member.body) fail(member, "Expected method body");
-        const primary = ds.filter(d => d.kind !== "Graph");
+        const primary = ds.filter(d => !["Graph", "GraphData"].includes(d.kind));
         const graph = ds.find(d => d.kind === "Graph");
-        if (primary.length !== 1 || ds.length > 2 || (graph &&
-            (primary[0].kind === "Bind" || !graph.args[0].description.trim())))
-            fail(member, "Graph requires a reflected method and nonempty description");
+        const graphData = ds.find(d => d.kind === "GraphData");
+        if (primary.length !== 1 || ds.filter(d => d.kind === "Graph").length > 1 ||
+            ds.filter(d => d.kind === "GraphData").length > 1 ||
+            (graph && (primary[0].kind === "Bind" || !graph.args[0].description.trim())) ||
+            (graphData && primary[0].kind === "Bind"))
+            fail(member, "Graph metadata requires a reflected method");
         asset.methods.push({ ...fieldSignature(member), ...primary[0],
-            parameters: member.parameters.map(fieldSignature), graph: graph?.args[0] });
+            parameters: member.parameters.map(fieldSignature), graph: graph?.args[0],
+            graphData: graphData?.args[0] });
     }
     return asset;
 }

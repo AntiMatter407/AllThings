@@ -70,7 +70,7 @@ namespace BlueprintScript
         bool Method()
         {
             static const TSet<FString> Tags = {
-                TEXT("Override"), TEXT("Bind"), TEXT("Function"), TEXT("Event"), TEXT("Graph"), TEXT("GraphEvent")
+                TEXT("Override"), TEXT("Bind"), TEXT("Function"), TEXT("Event"), TEXT("Implement"), TEXT("Graph"), TEXT("GraphEvent")
             };
             bool bReflected = false;
             while (At('@'))
