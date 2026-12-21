@@ -208,8 +208,13 @@ bool FBlueprintScriptGraphWindowsTest::RunTest(const FString&)
         {"kind":"interface","name":"ProbeInteract","owner":"UE.BlueprintScriptProbe","nodes":{
             "Entry":{"type":"FunctionEntry"},"ReadCount":{"type":"VariableGet","member":"Count","pos":[0,160]},
             "Add":{"type":"CallFunction","owner":"UE.KismetMathLibrary","member":"Add_IntInt","pos":[192,144]},
-            "Return":{"type":"FunctionResult","pos":[576,0]}
-        },"links":{"Entry.then":"Return.execute","Entry.Delta":"Add.B","ReadCount.Count":"Add.A","Add.ReturnValue":"Return.ReturnValue"}}
+            "Positive":{"type":"CallFunction","owner":"UE.KismetMathLibrary","member":"Greater_IntInt","pos":[320,144]},
+            "Branch":{"type":"IfThenElse","pos":[480,0]},
+            "Return":{"type":"FunctionResult","pos":[720,0]},
+            "ReturnZero":{"type":"FunctionResult","pos":[720,144]}
+        },"links":{"Entry.then":"Branch.execute","Entry.Delta":"Add.B","ReadCount.Count":"Add.A",
+            "Add.ReturnValue":["Positive.A","Return.ReturnValue"],"Positive.ReturnValue":"Branch.Condition",
+            "Branch.then":"Return.execute","Branch.else":"ReturnZero.execute"}}
     ])json");
     TArray<TSharedPtr<FJsonValue>> Graphs;
     if (!TestTrue(TEXT("Decode graph tables"), FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Source), Graphs))) return false;
@@ -227,6 +232,7 @@ bool FBlueprintScriptGraphWindowsTest::RunTest(const FString&)
     if (!TestNotNull(TEXT("Find reflected Count member"), Count)) return false;
     TestEqual(TEXT("Event calls the custom event and passes its input"), Count->GetPropertyValue_InContainer(CDO), 7);
     TestEqual(TEXT("Interface function uses its own graph"), IBlueprintScriptProbe::Execute_ProbeInteract(CDO, 5), 12);
+    TestEqual(TEXT("Interface function follows the second return path"), IBlueprintScriptProbe::Execute_ProbeInteract(CDO, -8), 0);
 
     auto Captured = CaptureGraphData(*BP);
     for (const auto& Value : Captured)

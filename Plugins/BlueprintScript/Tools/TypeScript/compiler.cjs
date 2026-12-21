@@ -86,7 +86,7 @@ function describe(file, removed, checker) {
         n.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword));
     const cls = classes[0];
     if (classes.length !== 1 || !cls.name) fail(file, "Expected one named default class");
-    const decorators = annotations(cls, ["Blueprint", "Defaults", "ComponentDefaults", "GraphData"]);
+    const decorators = annotations(cls, ["Blueprint", "ClassSettings", "Defaults", "ComponentDefaults", "GraphData"]);
     if (decorators.filter(d => d.kind === "Blueprint").length !== 1) fail(cls, "Expected one @BS.Blueprint()");
     const heritage = token => cls.heritageClauses?.find(c => c.token === token)?.types.map(t => t.getText()) || [];
     const parent = heritage(ts.SyntaxKind.ExtendsKeyword)[0];
@@ -192,7 +192,7 @@ function view(text,fileName,records) {
     return text;
 }
 
-function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")) {
+function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts"), draft) {
     input = path.resolve(input);
     if (!input.endsWith(".ts") || input.endsWith(".d.ts")) throw Error("Expected a .ts source file");
     const options = {
@@ -204,12 +204,21 @@ function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")
     const records=new Map(), compilerHost=ts.createCompilerHost(options);
     const read=compilerHost.readFile;
     compilerHost.readFile=name=>{
-        const text=read(name);
+        const text=draft!==undefined && path.resolve(name)===input ? draft : read(name);
         if (!text || name.endsWith(".d.ts") || !text.includes("@BS.")) return text;
         return view(text,name,path.resolve(name)===input?records:new Map());
     };
     const program=ts.createProgram([input,path.join(__dirname,"bs.d.ts"),path.resolve(typings)],options,compilerHost);
     const errors = ts.getPreEmitDiagnostics(program).filter(d => {
+        // K2 owns missing interface stubs. The preview Blueprint compiler verifies them.
+        // A declared method with an incompatible signature still reports TS2416.
+        if (draft!==undefined && d.code===2420 && d.file) {
+            const cls=ts.getTokenAtPosition(d.file,d.start).parent;
+            if (ts.isClassDeclaration(cls) && ts.getDecorators(cls)?.some(dec=>
+                dec.expression.expression?.getText()==="BS.Blueprint") &&
+                cls.heritageClauses?.find(c=>c.token===ts.SyntaxKind.ImplementsKeyword)?.types
+                    .every(t=>t.getText().startsWith("UE."))) return false;
+        }
         if (d.code !== 2564 || !d.file) return true;
         const n = ts.getTokenAtPosition(d.file,d.start).parent;
         return !ts.isPropertyDeclaration(n) || !ts.getDecorators(n)?.some(dec =>
@@ -219,6 +228,22 @@ function compile(input, output, typings = path.join(__dirname, "sample-ue.d.ts")
         getNewLine: () => ts.sys.newLine };
     if (errors.length) throw Error(ts.formatDiagnostics(errors, host));
     const file = program.getSourceFile(input);
+    if (draft!==undefined) {
+        const checker=program.getTypeChecker();
+        for (const cls of file.statements.filter(ts.isClassDeclaration)) {
+            const base=checker.getTypeAtLocation(cls).getBaseTypes()?.[0];
+            for (const method of cls.members.filter(ts.isMethodDeclaration)) {
+                if (!ts.getDecorators(method)?.some(d=>d.expression.expression?.getText()==="BS.Override")) continue;
+                const target=base?.getProperty(method.name.getText());
+                if (!target) fail(method,"Override target missing");
+                const actual=checker.getTypeAtLocation(method), expected=checker.getTypeOfSymbolAtLocation(target,method);
+                const count=t=>t.getCallSignatures()[0]?.parameters.length;
+                if (count(actual)!==count(expected) || !checker.isTypeAssignableTo(actual,expected) ||
+                    !checker.isTypeAssignableTo(expected,actual)) fail(method,"Override signature mismatch");
+            }
+        }
+        return;
+    }
     const removed = new Set();
     const checker = program.getTypeChecker();
     const asset = describe(file, removed, checker);

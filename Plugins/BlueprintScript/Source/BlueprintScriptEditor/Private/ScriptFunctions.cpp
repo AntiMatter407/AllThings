@@ -1,4 +1,5 @@
 #include "ScriptFunctions.h"
+#include "ScriptClass.h"
 #include "Dom/JsonObject.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphPin.h"
@@ -37,6 +38,7 @@ namespace BlueprintScript
             UEdGraph* Graph = nullptr;
             UK2Node_FunctionEntry* Entry = nullptr;
             UK2Node_FunctionResult* Result = nullptr;
+            bool bMultipleResults = false;
             FName Name;
             FGuid Id;
             FString ReturnType = TEXT("void");
@@ -125,10 +127,25 @@ namespace BlueprintScript
 
                 TArray<UK2Node_FunctionResult*> Results;
                 Graph->GetNodesOfClass(Results);
-                if (Results.Num() > 1) { Result.Pop(); continue; }
+                Info.bMultipleResults = Results.Num() > 1;
                 if (!Results.IsEmpty())
                 {
                     Info.Result = Results[0];
+                    for (const auto* Exit : Results)
+                    {
+                        if (Exit->UserDefinedPins.Num() != Info.Result->UserDefinedPins.Num())
+                        {
+                            bSupported = false;
+                            break;
+                        }
+                        for (int32 Index = 0; Index < Exit->UserDefinedPins.Num(); ++Index)
+                        {
+                            const auto& Pin = Exit->UserDefinedPins[Index];
+                            const auto& First = Info.Result->UserDefinedPins[Index];
+                            if (!Pin || !First || Pin->PinName != First->PinName || Pin->PinType != First->PinType)
+                                bSupported = false;
+                        }
+                    }
                     if (Info.Result->UserDefinedPins.Num() > 1)
                     {
                         Result.Pop();
@@ -221,7 +238,7 @@ namespace BlueprintScript
             return false;
         }
 
-        static bool SetPins(FSpec& Spec, FText& Problem)
+        static bool SetPins(FSpec& Spec, FText& Problem, UBlueprint& BP)
         {
             auto ResetPins = [](UK2Node_EditablePinBase& Node)
             {
@@ -238,17 +255,18 @@ namespace BlueprintScript
                     return false;
                 }
 
-            if (!Spec.Existing->Result)
-                Spec.Existing->Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Spec.Existing->Entry);
-            if (!Spec.Existing->Result)
-            {
-                Problem = FText::FromString(TEXT("Cannot create function result node: ") + Spec.Name.ToString());
-                return false;
-            }
-            Spec.Existing->Result->Modify();
-            ResetPins(*Spec.Existing->Result);
+            // Native user-created functions only add a result terminator when they have outputs.
             if (Spec.ReturnType != TEXT("void"))
             {
+                if (!Spec.Existing->Result)
+                    Spec.Existing->Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Spec.Existing->Entry);
+                if (!Spec.Existing->Result)
+                {
+                    Problem = FText::FromString(TEXT("Cannot create function result node: ") + Spec.Name.ToString());
+                    return false;
+                }
+                Spec.Existing->Result->Modify();
+                ResetPins(*Spec.Existing->Result);
                 FEdGraphPinType ReturnPin;
                 PinType(Spec.ReturnType, ReturnPin);
                 if (!Spec.Existing->Result->CreateUserDefinedPin(K2::PN_ReturnValue, ReturnPin, EGPD_Input, false))
@@ -256,6 +274,13 @@ namespace BlueprintScript
                     Problem = FText::FromString(TEXT("Cannot create function return pin: ") + Spec.Name.ToString());
                     return false;
                 }
+            }
+            else if (Spec.Existing->Result)
+            {
+                Spec.Existing->Result->Modify();
+                ResetPins(*Spec.Existing->Result);
+                FBlueprintEditorUtils::RemoveNode(&BP, Spec.Existing->Result, true);
+                Spec.Existing->Result = nullptr;
             }
             Spec.Existing->Entry->MetaData.Category = FText::FromString(Spec.Category);
             return true;
@@ -354,6 +379,7 @@ namespace BlueprintScript
             return false;
         };
         TSet<FGuid> RemovedIds;
+        if (!Removed.IsEmpty() && !CanChangeReferencedClass(BP,Problem)) return false;
         for (const TSharedPtr<FJsonValue>& Value : Removed)
         {
             FGuid Id;
@@ -397,6 +423,8 @@ namespace BlueprintScript
                     Spec.Existing->Parameters.Num() != Spec.Parameters.Num();
                 if (bSignatureChanged)
                 {
+                    if (Spec.Existing->bMultipleResults)
+                        return Fail(TEXT("Edit the signature of a function with multiple returns in Blueprint first."));
                     if (IsReferenced(Spec.Existing->Name) || HasFunctionBody(*Spec.Existing))
                         return Fail(TEXT("Cannot change a referenced or implemented function signature: ") + Spec.Existing->Name.ToString());
                 }
@@ -432,7 +460,7 @@ namespace BlueprintScript
             Spec.Existing->Graph->Modify();
             if (Spec.Existing->Name != Spec.Name) Utils::RenameGraph(Spec.Existing->Graph, Spec.Name.ToString());
             if (Spec.Existing->ReturnType != Spec.ReturnType || Spec.Existing->Parameters.Num() != Spec.Parameters.Num())
-                if (!SetPins(Spec, Problem)) return false;
+                if (!SetPins(Spec, Problem, BP)) return false;
             else
             {
                 for (int32 Index = 0; Index < Spec.Parameters.Num(); ++Index)
@@ -442,7 +470,7 @@ namespace BlueprintScript
                     TypeName(Spec.Parameters[Index].Pin, NewType);
                     if (OldType != NewType || Spec.Existing->Parameters[Index].Name != Spec.Parameters[Index].Name)
                     {
-                        if (!SetPins(Spec, Problem)) return false;
+                        if (!SetPins(Spec, Problem, BP)) return false;
                         break;
                     }
                 }
@@ -469,7 +497,7 @@ namespace BlueprintScript
             Created.Id = Spec.Id;
             Created.ReturnType = TEXT("void");
             Spec.Existing = &Created;
-            if (!SetPins(Spec, Problem)) return false;
+            if (!SetPins(Spec, Problem, BP)) return false;
             Spec.Existing = nullptr;
         }
 

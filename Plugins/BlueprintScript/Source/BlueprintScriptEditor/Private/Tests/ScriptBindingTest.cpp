@@ -3,6 +3,11 @@
 #include "ScriptBinding.h"
 #include "ActorScript.h"
 #include "ScriptDocument.h"
+#include "ScriptValues.h"
+#include "Kismet2/StructureEditorUtils.h"
+#include "Kismet2/EnumEditorUtils.h"
+#include "Engine/UserDefinedEnum.h"
+#include "StructUtils/UserDefinedStruct.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/SimpleConstructionScript.h"
@@ -99,10 +104,167 @@ bool FBlueprintScriptVariableTest::RunTest(const FString&)
     FKismetEditorUtilities::CompileBlueprint(BP);
     TestTrue(TEXT("Export retyped double"),SyncActor(*BP,Doc,EActorTransfer::Export) &&
         Doc.Text.Contains(TEXT("EnabledLocal!: number;")) && BP->NewVariables.Last().VarGuid == NativeId && !Doc.Text.Contains(NativeId.ToString(EGuidFormats::Digits)));
+    auto& Variable = BP->NewVariables.Last();
+    Variable.PropertyFlags &= ~CPF_DisableEditOnInstance;
+    Variable.Category = FText::FromString(TEXT("Settings"));
+    Variable.SetMetaData(TEXT("Tooltip"),TEXT("Measured value"));
+    Variable.SetMetaData(TEXT("ClampMin"),TEXT("0"));
+    Variable.SetMetaData(TEXT("ExposeOnSpawn"),TEXT("true"));
+    FKismetEditorUtilities::CompileBlueprint(BP);
+    if (!TestTrue(TEXT("Export editable, category, tooltip and numeric clamp"),SyncActor(*BP,Doc,EActorTransfer::Export) &&
+        Doc.Text.Contains(TEXT("editable")) && Doc.Text.Contains(TEXT("Settings")) &&
+        Doc.Text.Contains(TEXT("Measured value")) && Doc.Text.Contains(TEXT("clampMin")) &&
+        Doc.Text.Contains(TEXT("exposeOnSpawn")))) return false;
+    const FString MetadataSource = Doc.Text;
+    const int32 Decorator = Doc.Text.Find(TEXT("@BS.Property("));
+    const int32 End = Doc.Text.Find(TEXT(")"),ESearchCase::CaseSensitive,ESearchDir::FromStart,Decorator);
+    Doc.Text.RemoveAt(Decorator,End-Decorator+1);
+    Doc.Text.InsertAt(Decorator,TEXT("@BS.Property({ readOnly: true })"));
+    if (!TestTrue(TEXT("Script removes instance editing and applies read-only"),Apply() &&
+        (BP->NewVariables.Last().PropertyFlags & CPF_DisableEditOnInstance) &&
+        (BP->NewVariables.Last().PropertyFlags & CPF_BlueprintReadOnly) &&
+        !BP->NewVariables.Last().HasMetaData(TEXT("Tooltip")) &&
+        !BP->GeneratedClass->FindPropertyByName(TEXT("EnabledLocal"))->GetBoolMetaData(TEXT("ExposeOnSpawn")))) return false;
+    Doc.Text = MetadataSource;
+    if (!TestTrue(TEXT("Script restores editor variable settings"),Apply() &&
+        !(BP->NewVariables.Last().PropertyFlags & (CPF_DisableEditOnInstance | CPF_BlueprintReadOnly)) &&
+        BP->NewVariables.Last().Category.ToString()==TEXT("Settings") &&
+        BP->NewVariables.Last().GetMetaData(TEXT("Tooltip"))==TEXT("Measured value") &&
+        BP->GeneratedClass->FindPropertyByName(TEXT("EnabledLocal"))->GetBoolMetaData(TEXT("ExposeOnSpawn")))) return false;
     FBlueprintEditorUtils::RemoveMemberVariable(BP,TEXT("EnabledLocal"));
     FKismetEditorUtilities::CompileBlueprint(BP);
     TestTrue(TEXT("Export UE deletion"),SyncActor(*BP,Doc,EActorTransfer::Export) && Doc.Text==Empty);
-    return true;
+    Doc.Text.InsertAt(Doc.Text.Len()-2,
+        TEXT("  @BS.Property() ByName: BS.Map<BS.int32, BS.Name> = {Alpha: 4};\n")
+        TEXT("  @BS.Property() ByNumber: BS.Map<string, BS.int32> = {\"-2\": \"second\"};\n"));
+    if (!Apply()) return false;
+    auto* NameMap = FindFProperty<FMapProperty>(BP->GeneratedClass,TEXT("ByName"));
+    auto* NumberMap = FindFProperty<FMapProperty>(BP->GeneratedClass,TEXT("ByNumber"));
+    if (!TestTrue(TEXT("Both maps have typed keys"),NameMap && NameMap->KeyProp->IsA<FNameProperty>() &&
+        NumberMap && NumberMap->KeyProp->IsA<FIntProperty>())) return false;
+    auto* Defaults = BP->GeneratedClass->GetDefaultObject();
+    FScriptMapHelper Names(NameMap,NameMap->ContainerPtrToValuePtr<void>(Defaults));
+    FScriptMapHelper Numbers(NumberMap,NumberMap->ContainerPtrToValuePtr<void>(Defaults));
+    const FName Alpha(TEXT("Alpha"));
+    const int32 Index = -2;
+    const int32 Score = 8;
+    const FString Label = TEXT("updated");
+    TestTrue(TEXT("Map values imported"),Names.FindValueFromHash(&Alpha) && Numbers.FindValueFromHash(&Index));
+    Names.AddPair(&Alpha,&Score);
+    Numbers.AddPair(&Index,&Label);
+    TestTrue(TEXT("Typed Map values export"),SyncActor(*BP,Doc,EActorTransfer::Export) &&
+        Doc.Text.Contains(TEXT("8")) && Doc.Text.Contains(TEXT("updated")));
+    const FString ValidMaps = Doc.Text;
+    Doc.Text.ReplaceInline(TEXT("\"-2\""),TEXT("\"-02\""));
+    TestTrue(TEXT("Reject noncanonical integer key"),Doc.Save() && !SyncActor(*BP,Doc,EActorTransfer::Load));
+    Doc.Text = ValidMaps;
+    if (!Apply()) return false;
+    Doc.Text.InsertAt(Doc.Text.Len()-2,
+        TEXT("  @BS.Property() BoundsValue: BS.Struct<\"/Script/CoreUObject.Box\"> = \"(Min=(X=1,Y=2,Z=3),Max=(X=4,Y=5,Z=6),IsValid=1)\";\n")
+        TEXT("  @BS.Property() DormancyValue: BS.Enum<\"/Script/Engine.ENetDormancy\"> = \"DORM_Initial\";\n")
+        TEXT("  @BS.Property() TextureValue: BS.Object<\"/Script/Engine.Texture\"> = \"/Engine/EngineResources/DefaultTexture.DefaultTexture\";\n")
+        TEXT("  @BS.Property() ActorType: BS.Class<\"/Script/Engine.Actor\"> = \"/Script/Engine.Pawn\";\n"));
+    if (!TestTrue(TEXT("Import asset-typed variable defaults"),Apply())) return false;
+    auto* Generated = BP->GeneratedClass.Get();
+    Defaults = Generated->GetDefaultObject();
+    auto* Bounds = FindFProperty<FStructProperty>(Generated,TEXT("BoundsValue"));
+    auto* Texture = FindFProperty<FObjectProperty>(Generated,TEXT("TextureValue"));
+    auto* ActorType = FindFProperty<FClassProperty>(Generated,TEXT("ActorType"));
+    auto* Dormancy = Generated->FindPropertyByName(TEXT("DormancyValue"));
+    if (!TestTrue(TEXT("Reflected asset-based types"),Bounds && Texture && ActorType && Dormancy)) return false;
+    auto* Box = Bounds->ContainerPtrToValuePtr<FBox>(Defaults);
+    TestEqual(TEXT("Struct value"),Box->Min,FVector(1,2,3));
+    TestEqual(TEXT("Enum value"),Values::Encode(Dormancy,Dormancy->ContainerPtrToValuePtr<void>(Defaults))->AsString(), FString(TEXT("DORM_Initial")));
+    TestNotNull(TEXT("Hard object loaded"),Texture->GetObjectPropertyValue_InContainer(Defaults));
+    TestEqual(TEXT("Hard class loaded"),ActorType->GetObjectPropertyValue_InContainer(Defaults), static_cast<UObject*>(APawn::StaticClass()));
+    Box->Min.X=2;
+    ActorType->SetObjectPropertyValue_InContainer(Defaults,AActor::StaticClass());
+    Texture->SetObjectPropertyValue_InContainer(Defaults,nullptr);
+    if (auto* Byte=CastField<FByteProperty>(Dormancy))
+        Byte->SetPropertyValue_InContainer(Defaults,DORM_DormantAll);
+    else if (auto* Enum=CastField<FEnumProperty>(Dormancy))
+        Enum->GetUnderlyingProperty()->SetIntPropertyValue(Enum->ContainerPtrToValuePtr<void>(Defaults),int64(DORM_DormantAll));
+    TestTrue(TEXT("Export edited struct, enum, object and class defaults"),SyncActor(*BP,Doc,EActorTransfer::Export) &&
+        Doc.Text.Contains(TEXT("X=2")) && Doc.Text.Contains(TEXT("DORM_DormantAll")) &&
+        !Doc.Text.Contains(TEXT("DefaultTexture.DefaultTexture")) && Doc.Text.Contains(TEXT("= \"/Script/Engine.Actor\"")));
+
+    const FString TypePrefix = BP->GetOutermost()->GetName();
+    auto* StructurePackage = CreatePackage(*(TypePrefix+TEXT("_Record")));
+    auto* EnumPackage = CreatePackage(*(TypePrefix+TEXT("_Choice")));
+    auto* Record = FStructureEditorUtils::CreateUserDefinedStruct(StructurePackage,TEXT("Record"),RF_Public|RF_Standalone);
+    auto* Choice = Cast<UUserDefinedEnum>(FEnumEditorUtils::CreateUserDefinedEnum(EnumPackage,TEXT("Choice"),RF_Public|RF_Standalone));
+    if (!Record || !Choice) return false;
+    ON_SCOPE_EXIT
+    {
+        StructurePackage->SetDirtyFlag(false);
+        EnumPackage->SetDirtyFlag(false);
+    };
+    FEnumEditorUtils::AddNewEnumeratorForUserDefinedEnum(Choice);
+    FEnumEditorUtils::AddNewEnumeratorForUserDefinedEnum(Choice);
+    auto* BoolField = CastField<FBoolProperty>(*TFieldIterator<FProperty>(Record));
+    if (!TestNotNull(TEXT("User-defined struct has initial bool field"),BoolField)) return false;
+    const FString MemberName = Record->GetAuthoredNameForField(BoolField);
+    const FString FirstChoice = Choice->GetDisplayNameTextByIndex(0).ToString();
+    const FString SecondChoice = Choice->GetDisplayNameTextByIndex(1).ToString();
+    Doc.Text.InsertAt(Doc.Text.Len()-2,FString::Printf(
+        TEXT("  @BS.Property() BlueprintRecord: BS.Struct<\"%s\"> = {\"%s\": true};\n")
+        TEXT("  @BS.Property() BlueprintChoice: BS.Enum<\"%s\"> = \"%s\";\n"),
+        *Record->GetPathName(),*MemberName,*Choice->GetPathName(),*SecondChoice));
+    if (!TestTrue(TEXT("Import user-defined asset declarations"),Apply())) return false;
+    Generated = BP->GeneratedClass.Get();
+    Defaults = Generated->GetDefaultObject();
+    auto* RecordProperty = FindFProperty<FStructProperty>(Generated,TEXT("BlueprintRecord"));
+    auto* ChoiceProperty = Generated->FindPropertyByName(TEXT("BlueprintChoice"));
+    if (!TestTrue(TEXT("User-defined assets resolve"),RecordProperty && RecordProperty->Struct==Record &&
+        Values::DefaultEnum(ChoiceProperty)==Choice)) return false;
+    auto* RecordData = RecordProperty->ContainerPtrToValuePtr<void>(Defaults);
+    TestTrue(TEXT("Authored field name decodes into struct"),BoolField->GetPropertyValue_InContainer(RecordData));
+    BoolField->SetPropertyValue_InContainer(RecordData,false);
+    {
+        Values::FPending NewChoice(ChoiceProperty);
+        if (!NewChoice.Parse(MakeShared<FJsonValueString>(FirstChoice))) return false;
+        NewChoice.Apply(Defaults);
+    }
+    TestTrue(TEXT("Reverse export of user-defined assets"),SyncActor(*BP,Doc,EActorTransfer::Export) &&
+        Doc.Text.Contains(Record->GetPathName()) && Doc.Text.Contains(Choice->GetPathName()) &&
+        !Doc.Text.Contains(BoolField->GetName()));
+
+    const FName NotifyName(TEXT("OnRep_BlueprintChoice"));
+    auto* NotifyGraph = FBlueprintEditorUtils::CreateNewGraph(BP,NotifyName,UEdGraph::StaticClass(),UEdGraphSchema_K2::StaticClass());
+    FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP,NotifyGraph,true,nullptr);
+    const int32 VariableIndex = FBlueprintEditorUtils::FindNewVariableIndex(BP,TEXT("BlueprintChoice"));
+    if (VariableIndex == INDEX_NONE) return false;
+    auto& Replicated = BP->NewVariables[VariableIndex];
+    Replicated.PropertyFlags |= CPF_Net|CPF_RepNotify;
+    Replicated.RepNotifyFunc = NotifyName;
+    Replicated.ReplicationCondition = COND_OwnerOnly;
+    Replicated.SetMetaData(FBlueprintMetadata::MD_Private,TEXT("true"));
+    BP->CategorySorting = {TEXT("Network"),TEXT("Other")};
+    FKismetEditorUtilities::CompileBlueprint(BP);
+    if (!TestTrue(TEXT("Export RepNotify, privacy and category order"),SyncActor(*BP,Doc,EActorTransfer::Export) &&
+        Doc.Text.Contains(TEXT("repNotify")) && Doc.Text.Contains(TEXT("COND_OwnerOnly")) &&
+        Doc.Text.Contains(TEXT("categoryOrder")) && Doc.Text.Contains(TEXT("private")))) return false;
+    const FString ReplicatedSource = Doc.Text;
+    const FString MissingCallback = ReplicatedSource.Replace(TEXT("\"OnRep_BlueprintChoice\""),TEXT("\"MissingCallback\""));
+    Doc.Text = MissingCallback;
+    TestFalse(TEXT("Missing RepNotify rejected by preview"),CheckScriptDraft(*BP,Doc));
+    const int32 RepEnd = ReplicatedSource.Find(TEXT(" BlueprintChoice"));
+    if (!TestTrue(TEXT("Found replicated declaration"),RepEnd != INDEX_NONE)) return false;
+    const int32 RepTag = ReplicatedSource.Left(RepEnd).Find(TEXT("@BS.Property("),ESearchCase::CaseSensitive,ESearchDir::FromEnd);
+    if (!TestTrue(TEXT("Found replicated decorator"),RepTag != INDEX_NONE)) return false;
+    Doc.Text = ReplicatedSource.Left(RepTag) + TEXT("@BS.Property({ replicated: true, readOnly: true })") + ReplicatedSource.Mid(RepEnd);
+    Doc.Text.ReplaceInline(TEXT("[\"Network\",\"Other\"]"),TEXT("[\"Other\",\"Network\"]"));
+    if (!TestTrue(TEXT("Script switches to replication and reverses category order"),Apply() &&
+        BP->CategorySorting == TArray<FName>{TEXT("Other"),TEXT("Network")} &&
+        BP->NewVariables[VariableIndex].RepNotifyFunc.IsNone() &&
+        (BP->NewVariables[VariableIndex].PropertyFlags & CPF_BlueprintReadOnly))) return false;
+    Doc.Text = ReplicatedSource;
+    if (!TestTrue(TEXT("Script restores replication callback, condition and privacy"),Apply() &&
+        BP->CategorySorting == TArray<FName>{TEXT("Network"),TEXT("Other")} &&
+        BP->NewVariables[VariableIndex].RepNotifyFunc == NotifyName &&
+        BP->NewVariables[VariableIndex].ReplicationCondition == COND_OwnerOnly &&
+        BP->NewVariables[VariableIndex].HasMetaData(FBlueprintMetadata::MD_Private))) return false;
+    return !HasAnyErrors();
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FScriptBindingTest, "BlueprintScript.P2.DefaultBinding",

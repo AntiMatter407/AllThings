@@ -12,6 +12,7 @@
 #include "Engine/BlueprintGeneratedClass.h"
 #include "GameFramework/Actor.h"
 #include "K2Node_CallFunction.h"
+#include "K2Node_FunctionEntry.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/AutomationTest.h"
@@ -49,6 +50,14 @@ bool FBlueprintScriptFunctionsTest::RunTest(const FString&)
     FScriptDocument Document;
     Document.Open(RelativePath);
     if (!TestTrue(TEXT("Open function script"), Document.bLoaded && Document.Text == Added)) return false;
+    Document.Text = Added + TEXT("\nconst bad = ;");
+    TestTrue(TEXT("Syntax errors retain draft"), !CheckScriptDraft(*BP, Document) && Document.Dirty() && !Document.Problem.IsEmpty());
+    Document.Text = Added.Replace(TEXT("BS.int32"), TEXT("UE.MissingType"));
+    TestTrue(TEXT("Reject unsupported function signature"), !CheckScriptDraft(*BP, Document) && !Document.Problem.IsEmpty());
+    Document.Text = Added + TEXT("\n");
+    if (!CheckScriptDraft(*BP, Document)) { AddError(Document.Problem.ToString()); return false; }
+    TestNull(TEXT("Preview leaves live class alone"), BP->GeneratedClass->FindFunctionByName(TEXT("GetHealth")));
+    Document.Text = Added;
     if (!TestTrue(TEXT("Load function through actor script sync"), SyncActor(*BP, Document, EActorTransfer::Load)))
     {
         AddError(Document.Problem.ToString());
@@ -153,6 +162,43 @@ bool FBlueprintScriptFunctionsTest::RunTest(const FString&)
         if (Graph && Graph->GetFName() == TEXT("GetHealth")) RecreatedGraph = Graph;
     if (TestNotNull(TEXT("Find recreated function graph"), RecreatedGraph))
         TestNotEqual(TEXT("A deleted function receives a new identity when recreated"), RecreatedGraph->GraphGuid, StableId);
+    if (!RecreatedGraph) return false;
+    TArray<UK2Node_FunctionEntry*> Entries;
+    RecreatedGraph->GetNodesOfClass(Entries);
+    if (!TestEqual(TEXT("Find unique function entry"), Entries.Num(), 1)) return false;
+    FEdGraphPinType BonusType;
+    BonusType.PinCategory = UEdGraphSchema_K2::PC_Int;
+    if (!TestNotNull(TEXT("Add parameter in the Blueprint graph"),
+        Entries[0]->CreateUserDefinedPin(TEXT("bonus"), BonusType, EGPD_Output))) return false;
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+    Document.Text = Added;
+    FKismetEditorUtilities::CompileBlueprint(BP);
+    if (!SyncActor(*BP, Document, EActorTransfer::Export))
+    {
+        AddError(Document.Problem.ToString());
+        return false;
+    }
+    TestTrue(TEXT("Export Blueprint signature and retain the handwritten body"),
+        Document.Text.Contains(TEXT("bonus: BS.int32")) && Document.Text.Contains(TEXT("return amount;")));
+    if (!ReadBlueprintDeclaration(Document.Text, Declaration, Problem))
+    {
+        AddError(Problem.ToString());
+        return false;
+    }
+    const FString RebuildName = Name + TEXT("_Rebuilt");
+    UBlueprint* Rebuilt = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(),
+        CreatePackage(*(TEXT("/Game/") + RebuildName)), *RebuildName, BPTYPE_Normal,
+        UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+    if (!TestNotNull(TEXT("Create independent Blueprint for signature reimport"), Rebuilt)) return false;
+    ON_SCOPE_EXIT { Rebuilt->GetOutermost()->SetDirtyFlag(false); };
+    if (!ApplyScriptFunctions(*Rebuilt, Declaration->GetArrayField(TEXT("functions")), {}, true, Problem))
+    {
+        AddError(Problem.ToString());
+        return false;
+    }
+    const auto* RebuiltFunction = Rebuilt->GeneratedClass->FindFunctionByName(TEXT("GetHealth"));
+    if (!TestNotNull(TEXT("Reimport reflected function"), RebuiltFunction)) return false;
+    TestNotNull(TEXT("Reimport Blueprint-authored input"), FindFProperty<FIntProperty>(RebuiltFunction, TEXT("bonus")));
     return !HasAnyErrors();
 }
 

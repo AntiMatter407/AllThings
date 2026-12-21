@@ -20,6 +20,22 @@ npm run check
 
 ## P3 单文件编译
 
+类设置使用可选的 `@BS.ClassSettings`。父类由 `extends` 和相对导入确定，接口由 `implements` 确定。资产路径不能从原生类名推导时，导出器会补充 `parentPath` 或 `interfacePaths`。
+
+```ts
+@BS.Blueprint()
+@BS.ClassSettings({
+    description: "巡逻单位", category: "AI", displayName: "巡逻兵",
+    namespace: "Game.AI", hideCategories: ["Physics"],
+    abstract: true, runOnDrag: false, runInSequencer: true
+})
+export default class BP_Patrol_Script extends UE.Actor {}
+```
+
+还可设置 `constant` 和 `deprecated`。省略设置会恢复 UE 默认值。旧脚本首次迁移应先从蓝图预览导出，再用 `-Apply` 生成备份并补全设置，以免直接导入清空已有设置。
+
+编译草稿时从 `Tools/TypeScript/ue.d.ts` 读取项目类型声明，缺少时使用有限的 `sample-ue.d.ts`。声明文件没有覆盖的类型可能报错。编辑类默认值与逻辑写入的权限独立，例如 `InitialLifeSpan` 允许配置默认值，逻辑里只读。保存脚本不触发编译或导入。
+
 在项目根目录执行以下命令。TypeScript 5.9.3 已随仓库同步。需要按锁文件重装时先执行 `npm ci --ignore-scripts`。
 
 ```powershell
@@ -53,7 +69,7 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 
 ## 蓝图编辑
 
-打开、运行和打包均以蓝图资产为准。脚本面板显示磁盘脚本的内存副本，打开资产时不自动应用脚本。脚本名称后的 `*` 表示内存副本有未保存修改。工具栏的加载会重新读取磁盘脚本到内存并应用到内存蓝图；保存脚本会写回 TS 并同步内存蓝图；保存蓝图会以当前蓝图状态局部更新对应的反射声明。
+打开、运行和打包均以蓝图资产为准。脚本面板显示磁盘脚本的内存副本，打开资产时不自动应用脚本。脚本名称后的 `*` 表示内存副本有未保存修改。工具栏的加载会重新读取磁盘脚本到内存并应用到内存蓝图；保存脚本只写回 TS，编译仅检查当前草稿；保存蓝图会以当前蓝图状态局部更新对应的反射声明。
 
 项目设置 → Plugins → BlueprintScript 使用 `ScriptRoot`、`ScriptSuffix` 和 `bAutoCreateScripts`。本项目根目录为 `Scripts`，后缀填 `Script`，分隔符由插件添加。`/Game/Character/BP_Pawn` 只查找 `Scripts/Character/BP_Pawn_Script.ts`，界面显示 `Character.BP_Pawn_Script`。
 
@@ -96,7 +112,8 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 
 ## 编辑器内操作
 
-- **保存脚本** 将内存脚本写回磁盘，并将受支持的内容应用到内存蓝图；蓝图进入未保存状态，磁盘蓝图不修改。
+- **保存脚本** 只写回 TS 文件，允许保存有错误的源码。需要应用到内存蓝图时使用加载。
+- **编译** 检查当前草稿的语法和蓝图转换，在副本上试编译，不保存文件。
 - **加载** 工具栏的加载从磁盘读取脚本到内存副本，并将受支持的属性应用到当前蓝图；丢弃未保存的脚本修改前会提示确认。脚本窗口不重复放置加载按钮。
 - **保存蓝图** 保存蓝图后局部修改内存和磁盘脚本中的对应声明，保留手写代码。自动保存和烹饪不触发写回。若脚本内存副本有未保存修改或磁盘已变化，会保留脚本并提示冲突。
 
@@ -107,6 +124,23 @@ foreach ($script in Get-ChildItem ../../../../Scripts/BlueprintScriptExamples -F
 勾选“仅脚本内容”可筛选本文件声明的反射方法。Ctrl+F 聚焦搜索框，↑ 和 ↓ 循环切换结果，也可使用 Shift+F3 和 F3。源码视图搜索隐藏行时自动展开命中的代码块。生成的组件声明按蓝图组件树从父到子排列，变量按蓝图声明顺序排列，省略继承清单和默认值。
 
 本类变量取类型默认值时只保留声明，例如 `@BS.Property() Speed!: BS.int32;`。继承覆盖也直接声明在类体里。如果父类的 `Speed` 为 160，子类设为 0，则写 `@BS.Override() override Speed: BS.float = 0;`。继承组件的覆盖放在对应组件成员的对象表中。相对位置、旋转和缩放分别分组，每个变化轴各占一行。[完整覆盖示例](../../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts)
+
+组件表可记录静态网格等持久资产引用和可编辑的结构体模板。组件原本拥有一层固定默认子对象时，可通过对应属性名修改其字段，例如 `Settings: { Threshold: 42 }`。动态实例化子对象增删、换型和多层引用恢复仍待实现。父组件改名、换型或删除时，若引用蓝图尚未加载，转换会报告相关资产并取消改动。
+
+Actor 和组件的 Tick 设置以及 Actor 的移动复制量化按字段继承。枚举使用 UE 名称，例如 `@BS.Override() override PrimaryActorTick = { TickInterval: 0.25, TickGroup: "TG_PostPhysics" };`。组件碰撞设置在该组件表的 `BodyInstance` 中。命名预设只写 `{ Profile: "BlockAllDynamic" }`。自定义碰撞同时声明模式和对象通道，例如 `{ Profile: "Custom", Enabled: "QueryOnly", ObjectType: "ECC_Pawn", Responses: { ECC_Visibility: "ECR_Ignore" } }`。未列出的响应使用项目默认响应。删除整个 `BodyInstance` 条目会恢复父类或组件原生默认碰撞设置。
+
+一般结构体、枚举和硬引用变量用 UE 对象路径声明类型。结构体默认值使用 UE 原生属性文本，枚举使用枚举项名，硬引用使用持久资产或类路径。硬对象须匹配声明类型，硬类须继承声明的基类。空引用可省略初值或写 `null`。
+
+蓝图自定义结构体也可用对象字面量填写字段，例如 `{ Enabled: true }`，其中键是编辑器中的字段名。蓝图自定义枚举使用显示项名。重命名字段或枚举项后，对应脚本也需要更新。
+
+变量的 `readOnly` 对应蓝图只读，`private` 对应蓝图的 Private 设置。普通复制使用 `replicated: true`，通知复制使用 `repNotify: "OnRep_Value"`，回调通过蓝图函数或 `@BS.Function()` 声明。支持可选的 `replicationCondition: "COND_OwnerOnly"`。分类排列使用 `@BS.ClassSettings({ categoryOrder: ["Network", "Other"] })`。
+
+```ts
+@BS.Property() Bounds: BS.Struct<"/Script/CoreUObject.Box"> = "(Min=(X=1,Y=2,Z=3),Max=(X=4,Y=5,Z=6),IsValid=1)";
+@BS.Property() Dormancy: BS.Enum<"/Script/Engine.ENetDormancy"> = "DORM_Initial";
+@BS.Property() Icon!: BS.Object<"/Script/Engine.Texture">;
+@BS.Property() PawnType: BS.Class<"/Script/Engine.Actor"> = "/Script/Engine.Pawn";
+```
 
 先编译并保存父蓝图，再加载子类。父脚本导入以绑定路径为准，继承值来自已编译父类。旧脚本的集中 `overrides` 仍可加载，同一文件迁移时将该块中的值移到对应成员声明。
 

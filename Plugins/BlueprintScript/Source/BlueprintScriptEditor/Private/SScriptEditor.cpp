@@ -294,9 +294,43 @@ namespace BlueprintScript
         Session.bReady = !Session.LoadedBlock.IsEmpty();
     }
 
-    void ClearScriptSessions() { Sessions.Reset(); }
+    struct FPendingScriptExport
+    {
+        TWeakObjectPtr<UBlueprint> Blueprint;
+        TWeakPtr<FScriptDocument> Document;
+        FString Path, Baseline, Snapshot;
+        int32 Depth = 0;
+        TSet<TWeakObjectPtr<UBlueprint>> Origins;
+    };
+    static TMap<TWeakObjectPtr<UBlueprint>, FPendingScriptExport> PendingExports;
+    static bool bFlushingScripts = false;
+    static const FPendingScriptExport* ActiveExport = nullptr;
+#if WITH_DEV_AUTOMATION_TESTS
+    TFunction<void(UBlueprint&)> OnTestScriptWritten;
+#endif
+    void ClearScriptSessions() { PendingExports.Reset(); Sessions.Reset(); }
 
     void ExportSavedBlueprint(UBlueprint& BP)
+    {
+        auto* Session = Sessions.Find(&BP);
+        if (!Session || !Session->Document || !Session->Editor.IsValid() || Session->Path.IsEmpty()) return;
+        // Keep unrelated saves for the next tick. Stop a callback returning to its origin.
+        if (ActiveExport && ActiveExport->Origins.Contains(&BP)) return;
+        if (BP.bBeingCompiled || Session->Document->Dirty())
+        {
+            PendingExports.Remove(&BP);
+            ReportSessionIssue(Label(TEXT("脚本存在草稿或正在同步，已阻止覆盖。"),TEXT("Draft or nested sync detected. Export skipped.")));
+            return;
+        }
+        int32 Depth = 0;
+        for (UClass* C=BP.ParentClass; C; C=C->GetSuperClass()) ++Depth;
+        auto& Pending = PendingExports.Add(&BP, FPendingScriptExport{&BP, Session->Document, Session->Path,
+            Session->Document->Baseline, ActorSource(BP,FPaths::GetBaseFilename(Session->Path)), Depth, {}});
+        if (ActiveExport) Pending.Origins = ActiveExport->Origins;
+        Pending.Origins.Add(&BP);
+    }
+
+    static void WriteSavedScript(UBlueprint& BP)
     {
         auto* Session = Sessions.Find(&BP);
         if (!Session || !Session->Editor.IsValid() || !Session->Document || Session->Path.IsEmpty() ||
@@ -324,6 +358,36 @@ namespace BlueprintScript
             if (auto Panel = Session->Panel.Pin()) Panel->RefreshView();
         }
         else ReportSessionIssue(Label(TEXT("蓝图已保存，脚本写回失败。"), TEXT("Blueprint saved. Script export failed.")));
+    }
+
+    void FlushSavedBlueprints()
+    {
+        if (bFlushingScripts || PendingExports.IsEmpty()) return;
+        TGuardValue<bool> Guard(bFlushingScripts,true);
+        TArray<FPendingScriptExport> Batch;
+        PendingExports.GenerateValueArray(Batch);
+        PendingExports.Reset();
+        Batch.Sort([](const auto& A,const auto& B){ return A.Depth<B.Depth; });
+        for (const auto& Item : Batch)
+        {
+            UBlueprint* BP = Item.Blueprint.Get();
+            auto Doc = Item.Document.Pin();
+            const auto* Session = Sessions.Find(Item.Blueprint);
+            if (!BP || !Doc || !Session || Session->Document!=Doc || !Session->Editor.IsValid()) continue;
+            if (!GEditor || GEditor->PlayWorld || BP->bBeingCompiled || BP->GetOutermost()->IsDirty() ||
+                Doc->Path!=Item.Path || !Doc->Baseline.Equals(Item.Baseline,ESearchCase::CaseSensitive) ||
+                !Item.Snapshot.Equals(ActorSource(*BP,FPaths::GetBaseFilename(Item.Path)),ESearchCase::CaseSensitive))
+            {
+                ReportSessionIssue(Label(TEXT("保存后内容已变化，请再次保存。"),TEXT("Changes after save detected. Save again.")));
+                continue;
+            }
+            TGuardValue<const FPendingScriptExport*> Origin(ActiveExport,&Item);
+            WriteSavedScript(*BP);
+#if WITH_DEV_AUTOMATION_TESTS
+            if (OnTestScriptWritten && !Doc->Baseline.Equals(Item.Baseline,ESearchCase::CaseSensitive))
+                OnTestScriptWritten(*BP);
+#endif
+        }
     }
 
     UBlueprint* SScriptEditor::Asset() const
@@ -415,10 +479,17 @@ namespace BlueprintScript
                 + SHorizontalBox::Slot().AutoWidth().Padding(4, 0)
                 [
                     SNew(SButton).Text_Lambda([] { return Label(TEXT("保存脚本"), TEXT("Save Script")); })
-                    .ToolTipText_Lambda([] { return Label(TEXT("保存 TypeScript 文件并更新内存蓝图（Ctrl+S）"),
-                        TEXT("Save the TypeScript file and update the Blueprint in memory (Ctrl+S)")); })
+                    .ToolTipText_Lambda([] { return Label(TEXT("仅保存 TypeScript 文件（Ctrl+S）"),
+                        TEXT("Save only the TypeScript file (Ctrl+S)")); })
                     .IsEnabled_Lambda([this] { return Document->Dirty() && !Document->bConflict; })
                     .OnClicked(this, &SScriptEditor::Save)
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(4, 0)
+                [
+                    SNew(SButton).Text_Lambda([] { return Label(TEXT("编译"), TEXT("Compile")); })
+                    .ToolTipText_Lambda([] { return Label(TEXT("检查当前脚本并试编译蓝图副本，不保存文件"), TEXT("Check the current script and compile a Blueprint copy without saving")); })
+                    .IsEnabled_Lambda([this] { return Document->bLoaded && !Document->bConflict && Asset() != nullptr; })
+                    .OnClicked(this, &SScriptEditor::CompileScript)
                 ]
                 + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(6, 0)
                 [
@@ -559,6 +630,7 @@ namespace BlueprintScript
         Hit = INDEX_NONE;
         Search->SetText(FText::GetEmpty());
         Code->SetIsReadOnly(!Document->bLoaded);
+        bCompileSucceeded = false;
         Folds.Reset(Document->Text);
         RenderFolds();
         BuildMethods();
@@ -625,6 +697,8 @@ namespace BlueprintScript
         auto& Range = Methods[Index];
         const FString Replacement = Value.ToString().Replace(TEXT("\r\n"), TEXT("\n"));
         const int32 Delta = Replacement.Len() - Range.Length;
+        bCompileSucceeded = false;
+        Document->Problem = FText::GetEmpty();
         Document->Text.RemoveAt(Range.Start, Range.Length, EAllowShrinking::No);
         Document->Text.InsertAt(Range.Start, Replacement);
         Range.Length = Replacement.Len();
@@ -645,6 +719,8 @@ namespace BlueprintScript
             SetFoldDepth(MAX_int32);
             return;
         }
+        bCompileSucceeded = false;
+        Document->Problem = FText::GetEmpty();
         if (!Input.Equals(Folds.View,ESearchCase::CaseSensitive)) RenderFolds();
     }
 
@@ -652,6 +728,9 @@ namespace BlueprintScript
     {
         if (Document->bConflict) return Label(TEXT("磁盘文件已更改。请先复制本地修改，再重新加载。"), TEXT("File changed on disk. Copy your edits before reloading."));
         if (!Document->Problem.IsEmpty()) return Document->Problem;
+        if (bCompileSucceeded) return Document->Dirty()
+            ? Label(TEXT("编译通过 · 未保存"), TEXT("Compile succeeded · Unsaved"))
+            : Label(TEXT("编译通过"), TEXT("Compile succeeded"));
         if (!Document->bLoaded) return Label(TEXT("未找到脚本，可按需创建。"), TEXT("No script. Creation is optional."));
         if (bMethodsOnly) return FText::Format(Label(TEXT("仅脚本内容   ·   {0} 个函数{1}"), TEXT("Script only   ·   {0} functions{1}")),
             Methods.Num(), Document->Dirty() ? Label(TEXT("   ·   未保存"), TEXT("   ·   Unsaved")) : FText::GetEmpty());
@@ -670,37 +749,17 @@ namespace BlueprintScript
         }
         if (!Document->Dirty()) return FReply::Handled();
         Document->Problem = FText::GetEmpty();
-        if (!Document->Save()) return FReply::Handled();
-        auto* Session = Sessions.Find(BP);
-        const FString Block = ManagedBlock(Document->Text);
-        if (Block.IsEmpty())
-        {
-            if (Session)
-            {
-                Session->Path = Document->Path;
-                Session->LoadedBlock = Block;
-                Session->bReady = false;
-            }
-            return FReply::Handled();
-        }
-        if (!Session) return FReply::Handled();
-        if (ImportActor(*BP, *Document))
-        {
-            Session->Path = Document->Path;
-            Session->LoadedBlock = Block;
-            Session->bReady = true;
-        }
-        else
-        {
-            if (Document->Problem.IsEmpty())
-            {
-                Document->Problem = Label(TEXT("脚本已保存，但同步到内存蓝图失败。"),
-                    TEXT("Script saved, but syncing it to the Blueprint in memory failed."));
-            }
-            Session->Path = Document->Path;
-            Session->LoadedBlock = Block;
-            Session->bReady = false;
-        }
+        bCompileSucceeded = false;
+        Document->Save();
+        return FReply::Handled();
+    }
+
+    FReply SScriptEditor::CompileScript()
+    {
+        UBlueprint* BP = Asset();
+        bCompileSucceeded = BP && CheckScriptDraft(*BP, *Document);
+        if (!bCompileSucceeded && Document->Problem.IsEmpty())
+            Document->Problem = Label(TEXT("脚本无法生成蓝图。"), TEXT("Cannot generate Blueprint."));
         return FReply::Handled();
     }
 

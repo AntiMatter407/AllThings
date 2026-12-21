@@ -239,17 +239,30 @@ function graphStub(member) {
 
 function propertyValue(n,type,input) {
     const invalid=()=>fail(n,"Invalid default for "+type);
-    const container=/^BS\.(Set|Map)<([\w.]+)>$/.exec(type);
+    const assetType=/^BS\.(Struct|Enum|Object|Class)<"\/[\w/]+\.\w+">$/.exec(type);
+    if (assetType) {
+        if (input===undefined) return null;
+        if (["Object","Class"].includes(assetType[1])) {
+            if (input===null || (typeof input==="string" && /^\/[\w/]+\.\w+$/.test(input))) return input;
+        } else if (typeof input==="string" && input && !/[\r\n\0]/.test(input)) return input;
+        else if (assetType[1]==="Struct" && input && typeof input==="object" && !Array.isArray(input)) return input;
+        invalid();
+    }
+    const container=/^BS\.(Set|Map)<([\w.]+(?:<"\/[\w/]+\.\w+">)?)(?:,\s*(BS\.Name|BS\.int32))?>$/.exec(type);
     if (container || type.endsWith("[]")) {
         const inner=container?.[2]??type.slice(0,-2);
-        if (!/^[\w.]+$/.test(inner)) invalid();
+        if (!/^[\w.]+(?:<"\/[\w/]+\.\w+">)?$/.test(inner)) invalid();
         propertyValue(n,inner,undefined);
         if (container?.[1]==="Map") {
             if (input===undefined) return {};
             if (!input || typeof input!=="object" || Array.isArray(input)) invalid();
-            return Object.fromEntries(Object.entries(input).map(([k,v])=>[k,propertyValue(n,inner,v)]));
+            const entries=Object.entries(input);
+            const keyType=container[3];
+            if (keyType==="BS.int32" && entries.some(([k])=>String(propertyValue(n,keyType,Number(k)))!==k)) invalid();
+            if (keyType==="BS.Name" && new Set(entries.map(([k])=>propertyValue(n,keyType,k).toLowerCase())).size!==entries.length) invalid();
+            return Object.fromEntries(entries.map(([k,v])=>[keyType==="BS.Name"?propertyValue(n,keyType,k):k,propertyValue(n,inner,v)]));
         }
-        if (container && !["string","BS.Name","BS.int32"].includes(inner)) invalid();
+        if (container && (container[3] || !["string","BS.Name","BS.int32"].includes(inner))) invalid();
         if (input===undefined) return [];
         if (!Array.isArray(input)) invalid();
         const items=input.map(v=>propertyValue(n,inner,v));
@@ -297,8 +310,23 @@ function parse(text,componentNames=[],knownGraphs=[]) {
     const classes = file.statements.filter(n => ts.isClassDeclaration(n) && decorator(n,"Blueprint"));
     if (classes.length !== 1) throw Error("Expected one @BS.Blueprint class");
     const cls = classes[0], blueprint = decorator(cls,"Blueprint");
-    const blueprintAnnotation = annotations(cls,["Blueprint","Defaults","ComponentDefaults","GraphData"])
-        .find(d=>d.kind==="Blueprint");
+    const tags=annotations(cls,["Blueprint","ClassSettings","Defaults","ComponentDefaults","GraphData"]);
+    const blueprintAnnotation=tags.find(d=>d.kind==="Blueprint");
+    const settingTag=tags.find(d=>d.kind==="ClassSettings");
+    const settings=settingTag ? settingTag.args[0] : {};
+    if (tags.filter(d=>d.kind==="ClassSettings").length>1 || (settingTag && settingTag.args.length!==1) ||
+        !settings || typeof settings!=="object" || Array.isArray(settings))
+        fail(cls,"Expected one ClassSettings object");
+    for (const [k,v] of Object.entries(settings)) {
+        if (["description","category","parentPath","displayName","namespace"].includes(k) && typeof v==="string") continue;
+        if (["abstract","constant","deprecated","runOnDrag","runInSequencer"].includes(k) && typeof v==="boolean") continue;
+        if (k==="hideCategories" && Array.isArray(v) && v.every(x=>typeof x==="string" && x.trim())) continue;
+        if (k==="categoryOrder" && Array.isArray(v) && v.every(x=>typeof x==="string" && x.trim()) &&
+            new Set(v.map(x=>x.toLowerCase())).size===v.length) continue;
+        if (k==="interfacePaths" && v && typeof v==="object" && !Array.isArray(v) &&
+            Object.values(v).every(p=>typeof p==="string")) continue;
+        fail(cls,"Invalid class setting: "+k);
+    }
     const opts = blueprintAnnotation.args[0] ?? {};
     if (Object.keys(opts).some(k=>k!=="overrides")) fail(cls,"Unsupported Blueprint options");
     const graphs = readGraphs(cls,knownGraphs);
@@ -411,15 +439,27 @@ function parse(text,componentNames=[],knownGraphs=[]) {
         if (!ts.isPropertyDeclaration(n) || n.modifiers.length!==1) fail(n,"Unsupported reflected member");
         const args = annotations(n,["Property"])[0].args, options = args.length ? args[0] : {};
         if (args.length>1 || !options || typeof options!=="object" || Array.isArray(options) ||
-            Object.keys(options).some(k=>!["id","editable","renameFrom"].includes(k)) ||
+            Object.keys(options).some(k=>!["id","editable","renameFrom","category","tooltip","readOnly","private","replicated","repNotify","replicationCondition","exposeOnSpawn","clampMin","clampMax"].includes(k)) ||
+            ["repNotify","replicationCondition"].some(k=>k in options && (typeof options[k]!=="string" || !options[k])) ||
+            (options.replicated && options.repNotify) ||
+            (options.replicationCondition && !options.replicated && !options.repNotify) ||
+            ["category","tooltip"].some(k=>k in options && typeof options[k]!=="string") ||
+            ["readOnly","private","replicated","exposeOnSpawn"].some(k=>k in options && typeof options[k]!=="boolean") ||
+            ["clampMin","clampMax"].some(k=>k in options && !Number.isFinite(options[k])) ||
+            (options.clampMin > options.clampMax) ||
+            (options.exposeOnSpawn && (!options.editable || options.readOnly || options.private)) ||
             ("editable" in options && typeof options.editable!=="boolean") ||
             ("renameFrom" in options && (typeof options.renameFrom!=="string" || !options.renameFrom)) ||
             ("id" in options && !/^[a-f0-9]{32}$/i.test(options.id))) fail(n,"Invalid property options");
-        const f = fieldSignature(n), name=f.name, type=f.type==="BS.double"?"number":f.type;
+        const f = fieldSignature(n), name=f.name;
+        const type=f.type==="BS.double"?"number":f.type.replace(
+            /^(BS\.(?:Struct|Enum|Object|Class))<\s*(['"])(\/[\w/]+\.\w+)\2\s*>$/,
+            '$1<"$3">');
         const value=propertyValue(n,type,f.default);
         if (names.has(key(name))) fail(n,"Duplicate name " + name);
         names.add(key(name));
-        fields.set(name,{n,dec,name,type,editable:!!options.editable,rename:options.renameFrom,
+        const metadata=Object.fromEntries(Object.entries(options).filter(([k,v])=>!["id","editable","renameFrom"].includes(k) && v!==false && v!==""));
+        fields.set(name,{n,dec,name,type,editable:!!options.editable,metadata,rename:options.renameFrom,
             value:type==="boolean"?Number(value):value});
     }
     function typeIdentity(t) {
@@ -428,7 +468,7 @@ function parse(text,componentNames=[],knownGraphs=[]) {
         return imp ? imp.moduleSpecifier.text : name;
     }
     if (legacy && (inherited.size || [...components.values()].some(c=>c.table))) fail(cls,"Do not mix legacy defaults and component tables");
-    return {text,cls,blueprint,fields,components,functions,overrides,inherited,modern:modern&&!legacy,legacy,graphs,
+    return {text,cls,blueprint,settings,fields,components,functions,overrides,inherited,modern:modern&&!legacy,legacy,graphs,
         parent:cls.heritageClauses?.map(c=>[c.token,c.types.map(typeIdentity)])};
 }
 
@@ -521,10 +561,47 @@ function compactOptions(node) {
     return false;
 }
 
-function patch(script,bp,links,nodes,functions,graphs) {
+function patch(script,bp,links,nodes,functions,graphs,priorSource) {
     const {text,cls} = script, edits=[], renames=new Map();
     const edit = (start,end,s)=>edits.push({start,end,s});
     const replace = (n,s)=>edit(n.getStart(),n.end,s);
+    if (!isDeepStrictEqual(script.settings,bp.settings)) {
+        const old=decorator(cls,"ClassSettings"), next=decorator(bp.cls,"ClassSettings");
+        if (old) {
+            if (/\/\*|\/\//.test(old.getText().replace(/"(?:[^"\\]|\\.)*"/g,""))) fail(old,"Preserve commented class settings manually");
+            replace(old,next?.getText()??"");
+        } else if (next) {
+            let spelling=next.getText();
+            if (priorSource) {
+                const file=ts.createSourceFile("Previous.ts",priorSource,ts.ScriptTarget.Latest,true);
+                const cls=file.statements.find(n=>ts.isClassDeclaration(n) && decorator(n,"Blueprint"));
+                const tag=cls && decorator(cls,"ClassSettings");
+                const args=tag?.expression.arguments;
+                if (!file.parseDiagnostics.length && args?.length===1 &&
+                    isDeepStrictEqual(literal(args[0]),bp.settings)) spelling=tag.getText();
+            }
+            edit(script.blueprint.end,script.blueprint.end,"\n"+spelling);
+        }
+    }
+    if (!isDeepStrictEqual(script.parent,bp.parent)) {
+        const a=cls.heritageClauses,b=bp.cls.heritageClauses;
+        if (!a?.length || !b?.length || /\/\*|\/\//.test(text.slice(a[0].getStart(),a.end)))
+            fail(cls,"Cannot safely rewrite class heritage");
+        const imports=c=>c.getSourceFile().statements.filter(n=>ts.isImportDeclaration(n) && n.importClause?.name);
+        const parent=c=>c.heritageClauses.find(h=>h.token===ts.SyntaxKind.ExtendsKeyword)?.types[0].getText();
+        const old=imports(cls).find(n=>n.importClause.name.text===parent(cls));
+        const next=imports(bp.cls).find(n=>n.importClause.name.text===parent(bp.cls));
+        let header=bp.text.slice(b[0].getStart(),b.end);
+        if (next && old) {
+            header=header.replace(parent(bp.cls),parent(cls));
+            replace(old.moduleSpecifier,next.moduleSpecifier.getText());
+        } else if (next) {
+            if (imports(cls).some(n=>n.importClause.name.text===parent(bp.cls))) fail(cls,"Parent import collision");
+            edit(0,0,next.getText()+"\n");
+        } else if (old && !old.importClause.namedBindings &&
+            !text.slice(a.end).includes(parent(cls))) replace(old,"");
+        edit(a[0].getStart(),a.end,header);
+    }
     const format=v=>JSON.stringify(v,null,"\t").replace(/\n/g,"\n\t");
     const tableText=b=>{
         const parts=["Type: "+b.type];
@@ -604,10 +681,12 @@ function patch(script,bp,links,nodes,functions,graphs) {
             }
         }
         const arg = f.dec.expression.arguments[0];
-        if (arg && (f.rename || f.editable!==b.editable || arg.properties.some(p=>p.name.text==="id"))) {
+        const settings = {...(b.editable ? {editable:true} : {}),...b.metadata};
+        const settingsText = Object.keys(b.metadata).length ? format(settings) : b.editable ? "{ editable: true }" : "";
+        if (arg && (f.rename || f.editable!==b.editable || !isDeepStrictEqual(f.metadata,b.metadata) || arg.properties.some(p=>p.name.text==="id"))) {
             const comments = arg.getText().match(/\/\*[\s\S]*?\*\/|\/\/[^\n]*\n/g) ?? [];
-            replace(arg,comments.join(" ") + (b.editable?"{ editable: true }":""));
-        } else if (!arg && b.editable) edit(f.dec.end-1,f.dec.end-1,"{ editable: true }");
+            replace(arg,comments.join(" ") + settingsText);
+        } else if (!arg && settingsText) edit(f.dec.end-1,f.dec.end-1,settingsText);
     }
     const functionStubs = [], attachedGraphs = new Set();
     for (const [f,b] of functions.linked) {
@@ -616,8 +695,17 @@ function patch(script,bp,links,nodes,functions,graphs) {
             renames.set(f.name,b.name);
         }
         if (f.returnType !== b.returnType) replace(f.n.type,b.returnType);
-        if (f.parameters.length !== b.parameters.length)
-            fail(f.n,"Function parameter count changed in Blueprint. Split the signature edit from other changes.");
+        if (f.parameters.length < b.parameters.length) {
+            const prefixMatches = f.parameters.every((parameter,index) =>
+                parameter.name === b.parameters[index].name && parameter.type === b.parameters[index].type);
+            if (!prefixMatches) fail(f.n,"Blueprint signature additions must follow the existing parameters.");
+            const parameters = f.n.parameters;
+            const separator = parameters.length && !parameters.hasTrailingComma ? ", " : parameters.length ? " " : "";
+            const appended = b.parameters.slice(parameters.length).map(parameter => parameter.name + ": " + parameter.type);
+            edit(parameters.end, parameters.end, separator + appended.join(", "));
+        } else if (f.parameters.length > b.parameters.length) {
+            fail(f.n,"Blueprint removed a parameter. Update the script signature and its references before exporting.");
+        }
         for (let index = 0; index < f.parameters.length; ++index) {
             const oldParameter = f.n.parameters[index];
             const nextParameter = b.parameters[index];
@@ -772,6 +860,32 @@ function componentReferences(script,components,renamed) {
     return text;
 }
 
+function checkAccess(cls,{propertyAccess={},allowedOverrides}) {
+    function visit(n) {
+        if ((ts.isPropertyAccessExpression(n)||ts.isElementAccessExpression(n)) &&
+            (n.expression.kind===ts.SyntaxKind.ThisKeyword || n.expression.getText()==="Self")) {
+            const name=ts.isPropertyAccessExpression(n)?n.name.text:n.argumentExpression?.text;
+            if (Object.hasOwn(propertyAccess,name)) {
+                let ref=n;
+                while (ts.isParenthesizedExpression(ref.parent)||ts.isNonNullExpression(ref.parent)) ref=ref.parent;
+                const p=ref.parent;
+                const writing=(ts.isBinaryExpression(p) && p.left===ref && ts.isAssignmentOperator(p.operatorToken.kind)) ||
+                    ts.isDeleteExpression(p) || ts.isPostfixUnaryExpression(p) ||
+                    (ts.isPrefixUnaryExpression(p) && [ts.SyntaxKind.PlusPlusToken,ts.SyntaxKind.MinusMinusToken].includes(p.operator));
+                if (propertyAccess[name]==="hidden" || (writing && propertyAccess[name]!=="write"))
+                    fail(n,"UE property "+name+" does not allow "+(writing?"writing":"reading"));
+            }
+        }
+        ts.forEachChild(n,visit);
+    }
+    for (const n of cls.members) {
+        if (ts.isMethodDeclaration(n) && decorator(n,"Override") && allowedOverrides &&
+            !allowedOverrides.includes(n.name.getText())) fail(n,"UE function is not overridable: "+n.name.getText());
+        if (n.body) visit(n.body);
+        if (n.initializer && !decorator(n,"Component") && !decorator(n,"RootComponent")) visit(n.initializer);
+    }
+}
+
 function sync(options) {
     const {current,desired,ids={},previous={},load=false}=options;
     const source=desired.replace(/^[ \t]*\/\/ <BS\.Actor> [a-f0-9]{32}[ \t]*\n/im,"")
@@ -779,6 +893,28 @@ function sync(options) {
     const bp=parse(current+"}\n");
     const knownGraphs=[...bp.graphs.values()].map(({graph})=>graph);
     const script=parse(source,options.componentNames,knownGraphs);
+    if (options.checkDraft && (!options.checkLogicOnly || script.cls.members.some(n=>
+        ts.isMethodDeclaration(n) || decorator(n,"Field") || decorator(n,"Override") ||
+        (ts.isPropertyDeclaration(n) && !ts.getDecorators(n)?.length)))) {
+        if (isDeepStrictEqual(bp.parent,script.parent)) {
+            const propertyAccess={...options.propertyAccess};
+            for (const field of script.fields.values()) propertyAccess[field.name]=field.metadata.readOnly?"read":"write";
+            checkAccess(script.cls,{...options,propertyAccess});
+        }
+        // Keep relative imports rooted at the real file, but never emit or read its stale text.
+        const path=require("node:path");
+        const declarations=path.join(__dirname,"ue.d.ts");
+        const typing=fs.existsSync(declarations)?declarations:undefined;
+        const file=script.cls.getSourceFile();
+        const imports=file.statements.filter(ts.isImportDeclaration);
+        const prelude=(imports.some(i=>i.moduleSpecifier.text==="ue")?"":'import * as UE from "ue";')+
+            (imports.some(i=>i.moduleSpecifier.text==="blueprintscript")?"":'import {BS} from "blueprintscript";');
+        const paths=script.settings.interfacePaths??{};
+        const aliases=Object.keys(paths).filter(name=>/^[A-Za-z_]\w*$/.test(name))
+            .map(name=>"export interface "+name+" {}").join("\n");
+        const extra=aliases?'\ndeclare module "ue" { '+aliases+' }':"";
+        require("./compiler.cjs").compile(options.checkDraft,undefined,typing,prelude+source+extra);
+    }
     if (options.fresh || (!script.legacy && bp.components.size)) script.modern=true;
     for (const n of script.cls.members) {
         if (!decorator(n,"Field") && !decorator(n,"Method")) continue;
@@ -791,7 +927,13 @@ function sync(options) {
         if (!script.fields.has(name) && source.includes("// Unsupported: "+name+" ("))
             fail(script.cls,"Export the legacy declaration before importing "+name);
     }
-    if (JSON.stringify(bp.parent)!==JSON.stringify(script.parent)) fail(script.cls,"Parent or interfaces differ");
+    let classEdit;
+    if (load && (!isDeepStrictEqual(bp.parent,script.parent) || !isDeepStrictEqual(bp.settings,script.settings))) {
+        const get=(c,t)=>c.parent?.find(([token])=>token===t)?.[1]??[];
+        const parent=get(script,ts.SyntaxKind.ExtendsKeyword)[0];
+        if (!parent) fail(script.cls,"Missing Blueprint parent");
+        classEdit={parent,interfaces:get(script,ts.SyntaxKind.ImplementsKeyword),settings:script.settings};
+    }
     const links=match(bp,script,ids,previous,load);
     const components=match({fields:bp.components},{fields:script.components},ids,previous,load,true);
     const graphFunctions = new Map((options.graphs ?? [])
@@ -809,7 +951,7 @@ function sync(options) {
     const functionLinks=matchFunctions(blueprintFunctions,script.functions,options.previousFunctions??{},load);
     if (!load) {
         functionLinks.extra.push(...obsoleteStubs);
-        return {source:patch(script,bp,links,components,functionLinks,options.graphs),functions:blueprintFunctions};
+        return {source:patch(script,bp,links,components,functionLinks,options.graphs,options.priorSource),functions:blueprintFunctions};
     }
     for (const f of components.removed) {
         if (script.cls.members.some(n=>n.name?.getText()===f.name))
@@ -830,7 +972,7 @@ function sync(options) {
             f.root!==b.root || targets.components.get(f.name).attach!==b.attach || f.socket!==b.socket));
     const rows=[];
     const variableStructure=!!(links.extra.length || links.removed.length ||
-        [...links.linked].some(([f,b])=>f.name!==b.name || f.type!==b.type || f.editable!==b.editable));
+        [...links.linked].some(([f,b])=>f.name!==b.name || f.type!==b.type || f.editable!==b.editable || !isDeepStrictEqual(f.metadata,b.metadata)));
     const functionChanges=!!(functionLinks.extra.length || functionLinks.removed.length ||
         [...functionLinks.linked].some(([f,b])=>f.name!==b.name || !sameFunctionSignature(f,b) || f.category!==b.category));
     let structure=variableStructure || functionChanges;
@@ -838,8 +980,8 @@ function sync(options) {
     const edits=[];
     for (const f of script.fields.values()) {
         const b=links.linked.get(f);
-        rows.push({name:f.name,type:f.type,value:f.value,editable:f.editable,id:b?ids[b.name]:""});
-        if (!b || b.type!==f.type || b.name!==f.name || b.editable!==f.editable) structure=true;
+        rows.push({name:f.name,type:f.type,value:f.value,editable:f.editable,metadata:f.metadata,id:b?ids[b.name]:""});
+        if (!b || b.type!==f.type || b.name!==f.name || b.editable!==f.editable || !isDeepStrictEqual(f.metadata,b.metadata)) structure=true;
         else if (!isDeepStrictEqual(f.value,b.value)) {
             const literal=f.type==="boolean"?String(!!f.value):JSON.stringify(f.value);
             edits.push([b.n.name.getStart(),b.n.end,b.name+(f.value?": "+b.type+" = "+literal:"!: "+b.type)+";"]);
@@ -864,7 +1006,7 @@ function sync(options) {
     if (graphDataChanges && (graphChanged || variableStructure || overridesChanged))
         fail(script.cls,"Separate Blueprint graph edits from component, property and inherited-default edits");
     if (variableStructure && functionChanges) fail(script.cls,"Separate function and variable structural edits");
-    return {rows,functions:functionRows,removedFunctions:functionLinks.removed.map(f=>f.id),graphs:graphRows,
+    return {classEdit,rows,functions:functionRows,removedFunctions:functionLinks.removed.map(f=>f.id),graphs:graphRows,
         body,structure,variableStructure,functionChanges,nodes,graphChanged,graphDataChanges,normalized,
         ...(overridesChanged ? {overrides:targets.overrides} : {})};
 }
@@ -876,7 +1018,7 @@ function componentRows(components,links) {
     });
 }
 function declaration(source) {
-    const {cls,components,fields,functions,graphs}=parse(source);
+    const {cls,components,fields,functions,graphs,settings}=parse(source);
     const parent=cls.heritageClauses?.find(c=>c.token===ts.SyntaxKind.ExtendsKeyword)?.types[0]?.getText();
     const interfaces=cls.heritageClauses?.find(c=>c.token===ts.SyntaxKind.ImplementsKeyword)?.types.map(t=>t.getText()) ?? [];
     if (!parent || !cls.name) fail(cls,"Expected a named @BS.Blueprint class with extends");
@@ -886,22 +1028,22 @@ function declaration(source) {
         module=imp?.moduleSpecifier.text ?? "";
         if (!/^\.\.?\//.test(module)) fail(cls,"Expected a relative parent script import");
     }
-    if (ts.getDecorators(cls).some(dec => dec.expression.expression?.getText()!=="BS.Blueprint" &&
+    if (ts.getDecorators(cls).some(dec => dec.expression.expression?.getText()!=="BS.ClassSettings" && dec.expression.expression?.getText()!=="BS.Blueprint" &&
         dec.expression.expression?.getText()!=="BS.GraphData")) fail(cls,"Unsupported class decorators during creation");
     for (const n of cls.members) {
         if (ts.getDecorators(n)?.length && !["Property","Component","RootComponent","Function","Field","Method","Override","GraphData","Event","Implement"].some(k=>decorator(n,k)))
             fail(n,"Unsupported reflected member during creation");
     }
     const nodes=componentRows(components);
-    const rows=[...fields.values()].map(({name,type,value,editable,rename,n})=>{
+    const rows=[...fields.values()].map(({name,type,value,editable,metadata,rename,n})=>{
         if (rename) fail(n,"Cannot rename a property on a missing Blueprint");
-        return {name,type,value,editable,id:""};
+        return {name,type,value,editable,metadata,id:""};
     });
     const methods=[...functions.values()].map(({name,returnType,parameters,category,rename,n})=>{
         if (rename) fail(n,"Cannot rename a function on a missing Blueprint");
         return {name,returnType,parameters,category,id:""};
     });
-    return {parent,module,interfaces,nodes,rows,functions:methods,
+    return {parent,module,interfaces,settings,nodes,rows,functions:methods,
         graphs:[...graphs.values()].map(({graph})=>graph)};
 }
 module.exports={sync,declaration};

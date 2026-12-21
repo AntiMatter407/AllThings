@@ -9,6 +9,7 @@
 #include "Components/SceneComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Blueprint.h"
+#include "ScriptClass.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
@@ -36,7 +37,7 @@ namespace BlueprintScript
     {
         for (const auto& Entry : Schema.GetArrayField(TEXT("interfaces")))
         {
-            auto* Interface = NativeScriptType(Entry->AsString());
+            auto* Interface = ResolveScriptClass(Entry->AsString(),*Schema.GetObjectField(TEXT("settings")),true);
             if (!Interface || !Interface->HasAnyClassFlags(CLASS_Interface) ||
                 !FBlueprintEditorUtils::ImplementNewInterface(&BP,Interface->GetClassPathName())) return false;
         }
@@ -44,10 +45,10 @@ namespace BlueprintScript
         if (!Nodes.IsEmpty() && !ApplyComponents(BP,Nodes,Problem)) return false;
         FKismetEditorUtilities::CompileBlueprint(&BP);
         if (!BP.GeneratedClass || BP.Status == BS_Error) return false;
-        const auto& Rows = Schema.GetArrayField(TEXT("rows"));
-        if (!Rows.IsEmpty() && !ApplyScriptVariables(BP,Rows,true,Problem)) return false;
         const auto& Functions = Schema.GetArrayField(TEXT("functions"));
         if (!Functions.IsEmpty() && !ApplyScriptFunctions(BP,Functions,{},true,Problem)) return false;
+        const auto& Rows = Schema.GetArrayField(TEXT("rows"));
+        if (!Rows.IsEmpty() && !ApplyScriptVariables(BP,Rows,true,Problem)) return false;
         if (!Functions.IsEmpty()) RememberFunctions(BP,&Functions);
         return true;
     }
@@ -90,7 +91,7 @@ namespace BlueprintScript
                     return Fail(Doc.Problem.ToString());
                 const FString Module = Schema->GetStringField(TEXT("module"));
                 UClass* Parent = nullptr;
-                if (Module.IsEmpty()) Parent = NativeScriptType(Schema->GetStringField(TEXT("parent")));
+                if (Module.IsEmpty()) Parent = ResolveScriptClass(Schema->GetStringField(TEXT("parent")),*Schema->GetObjectField(TEXT("settings")),false);
                 else
                 {
                     const FString ParentFile = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / FPaths::GetPath(Path) / (Module+TEXT(".ts")));

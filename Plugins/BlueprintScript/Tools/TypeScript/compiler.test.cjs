@@ -2,6 +2,61 @@ const test = require("node:test");
 const { sync, declaration } = require("./variables.cjs");
 const assert = require("node:assert/strict");
 
+test("draft type diagnostics use memory and emit nothing",()=>{
+    const current="@BS.Blueprint() class T extends UE.Actor {\n";
+    const check=body=>sync({current,desired:current+body+"}",load:true,checkDraft:"NoDiskSource.ts"});
+    assert.throws(()=>check('@BS.Field() Count: number = "invalid";'),/TS2322/);
+    assert.throws(()=>check('@BS.Method() wrong(): number { return "invalid"; }'),/TS2322/);
+    assert.doesNotThrow(()=>check("@BS.Field() Count: number = 1;"));
+    assert.throws(()=>check("@BS.Override() Missing(): void {}"),/Override target missing/);
+    assert.throws(()=>check("@BS.Override() ReceiveBeginPlay(): number {return 1;}"),/Override signature mismatch/);
+    assert.doesNotThrow(()=>check("@BS.Override() ReceiveBeginPlay(): void {super.ReceiveBeginPlay();}"));
+});
+
+test("reflection access differentiates default values, reads and writes",()=>{
+    const current="@BS.Blueprint() class T extends UE.Actor {\n";
+    const check=body=>sync({current,desired:current+body+"}",load:true,checkDraft:"Reflected.ts",
+        propertyAccess:{InitialLifeSpan:"read",bCanBeDamaged:"write",Hidden:"hidden"},
+        allowedOverrides:["ReceiveBeginPlay"]});
+    assert.doesNotThrow(()=>check("@BS.Method() ok(){this.bCanBeDamaged = this.InitialLifeSpan > 0;}"));
+    assert.throws(()=>check("@BS.Method() bad(){this['InitialLifeSpan'] += 1;}"),/does not allow writing/);
+    assert.throws(()=>check("@BS.Method() bad(){return this.Hidden;}"),/does not allow reading/);
+    assert.throws(()=>check("@BS.Override() Fake(){}"),/not overridable/);
+    assert.doesNotThrow(()=>check("@BS.Override() override InitialLifeSpan: number = 10;"));
+    assert.throws(()=>check("@BS.Property({readOnly:true}) Count: BS.int32 = 1; @BS.Method() bad(){this.Count++;}"),/does not allow writing/);
+    assert.doesNotThrow(()=>check("@BS.Property({readOnly:true}) Count: BS.int32 = 1; @BS.Method() ok(){return this.Count;}"));
+    assert.doesNotThrow(()=>check("@BS.Property({private:true}) Count: BS.int32 = 1; @BS.Method() ok(){this.Count++;}"));
+});
+
+test("class settings and heritage patch preserve handwritten code",()=>{
+    const current='@BS.Blueprint()\n@BS.ClassSettings({category:"Combat",abstract:true})\nclass Demo extends UE.Pawn implements UE.Probe {\n';
+    const desired='// class note\n@BS.Blueprint()\nclass Demo extends UE.Actor {\n  helper(){ return 5; }\n}';
+    const updated=sync({current,desired}).source;
+    assert.match(updated,/extends UE.Pawn implements UE.Probe/);
+    assert.ok(updated.includes("// class note") && updated.includes("helper(){ return 5; }"));
+    assert.equal(sync({current,desired:updated,load:true}).classEdit,undefined);
+    assert.equal(sync({current,desired,load:true}).classEdit.parent,"UE.Actor");
+    assert.equal(declaration(updated).settings.category,"Combat");
+    for (const s of ['{abstract:1}','{missing:true}','null','{category:123}'])
+        assert.throws(()=>declaration(updated.replace('{category:"Combat",abstract:true}',s)),/class ?setting/i);
+});
+
+test("relative parent import survives class round trip",()=>{
+    const current='import BSParent from "./Next";\n@BS.Blueprint()\nclass Demo extends BSParent {\n';
+    const desired='import Old from "./Before";\n@BS.Blueprint()\nclass Demo extends Old {\n}';
+    const updated=sync({current,desired}).source;
+    assert.match(updated,/import Old from ".\/Next"/);
+    assert.equal(sync({current,desired:updated,load:true}).classEdit,undefined);
+});
+
+test("restore class decorator spelling only when the saved definition matches",()=>{
+    const desired='@BS.Blueprint()\nclass Demo extends UE.Actor {\n}';
+    const current='@BS.Blueprint()\n@BS.ClassSettings({"abstract":true,"category":"AI"})\nclass Demo extends UE.Actor {\n';
+    const priorSource=desired.replace("class Demo","@BS.ClassSettings({ category: 'AI', abstract:true })\nclass Demo");
+    assert.equal(sync({current,desired,priorSource}).source,priorSource);
+    assert.equal(sync({current,desired,priorSource:priorSource.replace("'AI'","'Other'")}).source,current+"}");
+});
+
 test("complex property literals, equality, and validation",()=>{
     const current='@BS.Blueprint() class Test extends UE.Actor {\n'+
         '@BS.Property() V: BS.Vector = {X:2};\n'+

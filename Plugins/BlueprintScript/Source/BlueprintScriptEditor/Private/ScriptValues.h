@@ -7,6 +7,9 @@ namespace BlueprintScript::Values
     using Json = TSharedPtr<FJsonValue>;
     bool Pin(FString Type,FEdGraphPinType& Out);
     FString TypeOf(const FProperty* P);
+    const UEnum* DefaultEnum(const FProperty* P);
+    bool IsEditableDefaultStruct(const UScriptStruct& Struct);
+    bool ParseEnum(const UEnum& Enum, const FString& Name, int64& Value);
     FString Literal(const Json& V);
     Json Encode(FProperty* P,const void* Data,const void* Base=nullptr);
     struct FPending
@@ -17,6 +20,6 @@ namespace BlueprintScript::Values
         FPending(const FPending&) = delete;
         ~FPending();
         bool Parse(const Json& Input,const void* Base=nullptr);
-        void Apply(UObject* Owner) const;
+        void Apply(void* Owner) const;
     };
 }

@@ -5,6 +5,8 @@ class UBlueprint;
 namespace BlueprintScript
 {
     struct FScriptDocument;
+    bool IsScriptFieldEditable(const UObject& Target, const FProperty& Property);
+    bool CheckScriptDraft(UBlueprint& Blueprint, FScriptDocument& Document);
     bool IsActorScript(const UBlueprint& Blueprint);
     FString ActorSource(const UBlueprint& Blueprint, const FString& Name);
     bool ImportActor(UBlueprint& Blueprint, FScriptDocument& Document, const FString& Before, FString& After, bool& Changed,

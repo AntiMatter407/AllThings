@@ -1,5 +1,7 @@
 # BlueprintScript 原生蓝图资产与脚本双向转换设计
 
+普通 K2 函数的节点映射、编辑器信息补全与测试见[蓝图函数图双向转换方案](BlueprintScript-蓝图函数图双向转换方案.md)。
+
 ## 1. 目标与范围
 
 从 UE 5.9 原生创建 Actor 蓝图的流程出发，先确认蓝图定义、编辑器数据与编译产物的归属，再据此设计脚本声明和双向转换。当前范围是普通 Actor 蓝图类资产，覆盖父子蓝图、C++ 父类和蓝图接口。关卡中的 Actor 实例留到后续阶段。
@@ -126,4 +128,4 @@ override ReceiveBeginPlay(): void {
 - **复用父子 Actor 样例检查函数图。** 先用 `ResolveSteps` 一类包含 `Branch`、`Switch` 和多个出口的函数验证逐引脚往返，再用事件图验证继承事件、父级调用、自定义事件和接口。分别验证仅改布局、仅改接线及两端修改同一输入的结果。
 - **验证保存后的结果。** 蓝图 → TS → 蓝图检查图、引用和运行结果，已有资产核对原布局。TS → 蓝图 → TS 检查规范脚本的稳定性。沿用计划中的跨进程三轮往返验收。 [已有验收项](BlueprintScript-实施进度与验收.md#p4-actor-双向转换)
 
-上述引擎机制来自 UE 5.9 源码。空 Actor 快照、逐字段的保存重载以及新语法的双向转换仍待实测。
+上述引擎机制来自 UE 5.9 源码。空 Actor 基线和首个手建函数的创建、编译、保存重载已由 [ScriptClassBaselineTest.cpp](../Plugins/BlueprintScript/Source/BlueprintScriptEditor/Private/Tests/ScriptClassBaselineTest.cpp) 对照验证；逐字段保存重载、其余类设置以及新语法的完整双向转换仍待实测。

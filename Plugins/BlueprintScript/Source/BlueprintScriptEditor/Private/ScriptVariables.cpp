@@ -1,10 +1,12 @@
 #include "ScriptVariables.h"
+#include "ScriptClass.h"
 #include "ScriptValues.h"
 #include "ScriptFunctions.h"
 #include "ScriptGraphs.h"
 #include "Engine/Blueprint.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
+#include "Components/ActorComponent.h"
 #include "EdGraphSchema_K2.h"
 #include "Interfaces/IPluginManager.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -29,6 +31,9 @@ namespace BlueprintScript
             FEdGraphPinType Pin;
             Values::Json Value;
             bool Editable;
+            TSharedPtr<FJsonObject> Metadata;
+            FName RepNotify;
+            ELifetimeCondition ReplicationCondition = COND_None;
         };
 
         static constexpr auto Key = TEXT("BlueprintScript.VariableNames");
@@ -55,7 +60,8 @@ namespace BlueprintScript
             return Map;
         }
         static bool Parse(UBlueprint* BP, const FString& Current, const FString& Desired, bool Load,
-            TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh=false, bool KeepBlueprintGraphs=false)
+            TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh=false, bool KeepBlueprintGraphs=false,
+            const FString& CheckDraft=FString(), bool CheckLogicOnly=false)
         {
             const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BlueprintScript"));
             if (!Plugin)
@@ -87,13 +93,45 @@ namespace BlueprintScript
             Request->SetBoolField(TEXT("fresh"),Fresh);
             if (BP && BP->ParentClass)
             {
+                if (!CheckDraft.IsEmpty())
+                {
+                    auto Access = MakeShared<FJsonObject>();
+                    for (TFieldIterator<FProperty> It(BP->ParentClass); It; ++It)
+                    {
+                        const bool Visible = It->HasAnyPropertyFlags(CPF_BlueprintVisible) &&
+                            (!It->HasAnyPropertyFlags(CPF_NativeAccessSpecifierPrivate) || It->GetBoolMetaData(TEXT("AllowPrivateAccess"))) &&
+                            !It->GetBoolMetaData(TEXT("BlueprintPrivate")) && !It->GetBoolMetaData(FBlueprintMetadata::MD_Private);
+                        Access->SetStringField(It->GetName(), !Visible ? TEXT("hidden") :
+                            It->HasAnyPropertyFlags(CPF_BlueprintReadOnly) ? TEXT("read") : TEXT("write"));
+                    }
+                    Request->SetObjectField(TEXT("propertyAccess"),Access);
+                    TArray<TSharedPtr<FJsonValue>> Allowed;
+                    for (TFieldIterator<UFunction> It(BP->ParentClass); It; ++It)
+                        if (UEdGraphSchema_K2::CanKismetOverrideFunction(*It) && !It->HasAnyFunctionFlags(FUNC_Final|FUNC_Private))
+                            Allowed.Add(MakeShared<FJsonValueString>(It->GetName()));
+                    Request->SetArrayField(TEXT("allowedOverrides"),Allowed);
+                }
                 TArray<TSharedPtr<FJsonValue>> Members;
                 for (TFieldIterator<FProperty> It(BP->ParentClass); It; ++It)
-                    if (!Values::TypeOf(*It).IsEmpty())
+                {
+                    const auto* Struct = CastField<FStructProperty>(*It);
+                    if (const auto* Object = CastField<FObjectProperty>(*It);
+                        Object && Object->PropertyClass->IsChildOf(UActorComponent::StaticClass())) continue;
+                    if (!Values::TypeOf(*It).IsEmpty() || Values::DefaultEnum(*It) ||
+                        (Struct && Values::IsEditableDefaultStruct(*Struct->Struct)))
                         Members.Add(MakeShared<FJsonValueString>(TEXT("property:")+It->GetName()));
+                }
                 Request->SetArrayField(TEXT("componentNames"),Members);
             }
             Request->SetStringField(TEXT("desired"),Desired);
+            if (!Load && BP && Current.Contains(TEXT("@BS.ClassSettings")) && !Desired.Contains(TEXT("@BS.ClassSettings")))
+            {
+                const FString Stored = BP->GetOutermost()->GetMetaData().GetValue(BP,TEXT("BlueprintScript.SourceV1"));
+                if (Stored.Len()>2) Request->SetStringField(TEXT("priorSource"),Stored.Mid(2));
+            }
+            Request->SetBoolField(TEXT("checkLogicOnly"),CheckLogicOnly);
+            if (!CheckDraft.IsEmpty())
+                Request->SetStringField(TEXT("checkDraft"),FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()/CheckDraft));
             Request->SetBoolField(TEXT("load"),Load);
             if (KeepBlueprintGraphs) Request->SetBoolField(TEXT("keepBlueprintGraphs"),true);
             if (BP) Request->SetObjectField(TEXT("ids"),Names(*BP,false));
@@ -148,9 +186,9 @@ namespace BlueprintScript
     }
 
     bool PlanSource(UBlueprint& BP, const FString& Current, const FString& Desired, bool Load,
-        TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh, bool KeepBlueprintGraphs)
+        TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh, bool KeepBlueprintGraphs,const FString& CheckDraft,bool CheckLogicOnly)
     {
-        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem,Fresh,KeepBlueprintGraphs);
+        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem,Fresh,KeepBlueprintGraphs,CheckDraft,CheckLogicOnly);
     }
 
     bool ReadBlueprintDeclaration(const FString& Source, TSharedPtr<FJsonObject>& Result, FText& Problem)
@@ -193,6 +231,23 @@ namespace BlueprintScript
             M.Name = FName(*Name);
             M.Value = Obj->TryGetField(TEXT("value"));
             M.Editable = Obj->GetBoolField(TEXT("editable"));
+            M.Metadata = Obj->GetObjectField(TEXT("metadata"));
+            FString RepNotify;
+            if (M.Metadata->TryGetStringField(TEXT("repNotify"),RepNotify))
+            {
+                const auto* Notify = BP.GeneratedClass->FindFunctionByName(FName(*RepNotify));
+                if (!Notify || Notify->NumParms != 0 || Notify->HasAnyFunctionFlags(FUNC_Static|FUNC_Net))
+                    return Fail(TEXT("RepNotify requires a parameterless Blueprint function: ")+RepNotify);
+                M.RepNotify = Notify->GetFName();
+            }
+            FString Condition;
+            if (M.Metadata->TryGetStringField(TEXT("replicationCondition"),Condition))
+            {
+                int64 Value;
+                if (!Values::ParseEnum(*StaticEnum<ELifetimeCondition>(),Condition,Value))
+                    return Fail(TEXT("Invalid replication condition: ")+Condition);
+                M.ReplicationCondition = static_cast<ELifetimeCondition>(Value);
+            }
             if (!Values::Pin(Type,M.Pin)) return Fail(TEXT("Unsupported type: ")+Type);
             const int32 Index = Utils::FindNewVariableIndex(&BP,M.Name);
             if (!Id.IsEmpty())
@@ -238,6 +293,7 @@ namespace BlueprintScript
             if (!MatchingBaseline || !Previous || !Previous->HasField(V.VarGuid.ToString(EGuidFormats::Digits)) || Used(V.VarName))
                 return Fail(TEXT("Stale script or referenced property, cannot delete: ") + V.VarName.ToString());
             Deleted.Add(V.VarName);
+            if (!CanChangeReferencedClass(BP,Problem)) return false;
         }
         // All schema and reference checks precede mutation. Reacquire fields after reinstancing.
         const FScopedTransaction Transaction(NSLOCTEXT("BlueprintScript","Variables","Sync Blueprint variables"));
@@ -257,6 +313,28 @@ namespace BlueprintScript
             Var.VarGuid = M.Id;
             if (M.Editable) Var.PropertyFlags &= ~CPF_DisableEditOnInstance;
             else Var.PropertyFlags |= CPF_DisableEditOnInstance;
+            if (M.Metadata->HasField(TEXT("readOnly")) && M.Metadata->GetBoolField(TEXT("readOnly")))
+                Var.PropertyFlags |= CPF_BlueprintReadOnly;
+            else Var.PropertyFlags &= ~CPF_BlueprintReadOnly;
+            Var.Category = FText::FromString(M.Metadata->HasField(TEXT("category")) ?
+                M.Metadata->GetStringField(TEXT("category")) : TEXT("Default"));
+            auto SetMetadata = [&](FName MetadataKey, const TCHAR* Option)
+            {
+                if (const auto Value = M.Metadata->TryGetField(Option))
+                    Var.SetMetaData(MetadataKey, Value->Type == EJson::String ? Value->AsString() :
+                        Value->Type == EJson::Number ? LexToString(Value->AsNumber()) : TEXT("true"));
+                else Var.RemoveMetaData(MetadataKey);
+            };
+            SetMetadata(TEXT("Tooltip"), TEXT("tooltip"));
+            SetMetadata(TEXT("ClampMin"), TEXT("clampMin"));
+            SetMetadata(TEXT("ClampMax"), TEXT("clampMax"));
+            SetMetadata(TEXT("ExposeOnSpawn"), TEXT("exposeOnSpawn"));
+            SetMetadata(FBlueprintMetadata::MD_Private,TEXT("private"));
+            Var.PropertyFlags &= ~(CPF_Net|CPF_RepNotify);
+            if (M.Metadata->HasField(TEXT("replicated"))) Var.PropertyFlags |= CPF_Net;
+            if (!M.RepNotify.IsNone()) Var.PropertyFlags |= CPF_Net|CPF_RepNotify;
+            Var.RepNotifyFunc = M.RepNotify;
+            Var.ReplicationCondition = M.ReplicationCondition;
         }
         if (Deleted.Num()) Utils::BulkRemoveMemberVariables(&BP,Deleted);
         // Keep unsupported members in their own slots.

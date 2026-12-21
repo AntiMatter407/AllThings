@@ -9,15 +9,26 @@ declare module "blueprintscript" {
 		type Rotator = { Pitch?: number, Yaw?: number, Roll?: number };
 		type LinearColor = { R?: number, G?: number, B?: number, A?: number };
 		type Set<T> = T[];
-		type Map<T> = Record<string,T>;
+		type Map<T, K extends string | number = string> = Record<K,T>;
+		type Struct<Path extends string> = string | Record<string, unknown>;
+		type Enum<Path extends string> = string;
+		type Object<Path extends string> = string | null;
+		type Class<Path extends string> = string | null;
 		type Ref<T> = T;
 		type Out<T> = T;
-		type Options = { flags?: string[], category?: string, editable?: boolean };
+		type Options = { flags?: string[], category?: string, editable?: boolean, tooltip?: string, readOnly?: boolean, private?: boolean,
+			replicated?: boolean, repNotify?: string, replicationCondition?: string, exposeOnSpawn?: boolean, clampMin?: number, clampMax?: number };
 		type Owner = { source: "Native" | "Parent" };
 		function Native(type: Function): Owner;
 		function Parent(type: Function): Owner;
 		const Self: unique symbol;
 		function Blueprint(options?: { overrides?: object }): ClassDecorator;
+		function ClassSettings(options: {
+			description?: string; category?: string; displayName?: string; namespace?: string;
+			hideCategories?: string[]; categoryOrder?: string[]; runOnDrag?: boolean; runInSequencer?: boolean;
+			abstract?: boolean; constant?: boolean; deprecated?: boolean;
+			interfacePaths?: Record<string,string>; parentPath?: string;
+		}): ClassDecorator;
 		type GraphNode = {
 			type: string;
 			member?: string;

@@ -1,4 +1,5 @@
 #include "ScriptComponents.h"
+#include "ScriptClass.h"
 #include "Components/SceneComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Blueprint.h"
@@ -152,7 +153,18 @@ namespace BlueprintScript
             {
                 if (S.Node==Default && (!S.Root || S.Node->ComponentClass!=S.Type || S.Name!=S.Node->GetVariableName()))
                     return Fail(TEXT("DefaultSceneRoot is managed by UE"));
-                if (S.Type!=S.Node->ComponentClass && Referenced(S.Node)) return Fail(TEXT("Referenced component: ")+Old);
+                if (S.Type!=S.Node->ComponentClass)
+                {
+                    if (Referenced(S.Node)) return Fail(TEXT("Referenced component: ")+Old);
+                    const auto* Template = S.Node->ComponentTemplate.Get();
+                    const auto* Defaults = Template->GetClass()->GetDefaultObject();
+                    for (TFieldIterator<FObjectProperty> Field(Template->GetClass()); Field; ++Field)
+                        if (Field->HasAnyPropertyFlags(CPF_InstancedReference) &&
+                            !Field->Identical_InContainer(Template,Defaults,0,PPF_DeepComparison))
+                            return Fail(TEXT("Cannot replace a component with customized subobjects: ")+Old);
+                    if (!CanChangeReferencedClass(BP,Problem)) return false;
+                }
+                if (S.Name!=S.Node->GetVariableName() && !CanChangeReferencedClass(BP,Problem)) return false;
                 Kept.Add(S.Node);
             }
             if (!S.Node || S.Node->GetVariableName()!=S.Name)
@@ -166,8 +178,11 @@ namespace BlueprintScript
             Index.Add(S.Name,Specs.Num()-1);
         }
         for (const auto& Pair : Local)
-            if (Pair.Value!=Default && !Kept.Contains(Pair.Value) && Referenced(Pair.Value))
-                return Fail(TEXT("Cannot delete referenced component: ")+Pair.Key.ToString());
+            if (Pair.Value!=Default && !Kept.Contains(Pair.Value))
+            {
+                if (Referenced(Pair.Value)) return Fail(TEXT("Cannot delete referenced component: ")+Pair.Key.ToString());
+                if (!CanChangeReferencedClass(BP,Problem)) return false;
+            }
         // Resolve all edges before changing anything, independently of declaration order.
         TArray<int32> Order;
         TSet<FName> Done;

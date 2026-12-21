@@ -1,5 +1,9 @@
 #include "ActorScript.h"
+#include "ScriptClass.h"
+#include "Misc/ScopeExit.h"
+#include "Kismet2/CompilerResultsLog.h"
 #include "ScriptValues.h"
+#include "ScriptCollisionDefaults.h"
 #include "UObject/MetaData.h"
 #include "UObject/UObjectIterator.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -19,13 +23,23 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
 #include "GameFramework/Actor.h"
+#include "ScriptInlineObjects.h"
 #include "Components/SceneComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Misc/SecureHash.h"
 #include "ScopedTransaction.h"
 #include "UObject/UnrealType.h"
 
 namespace BlueprintScript
 {
+    bool IsScriptFieldEditable(const UObject& Target, const FProperty& Property)
+    {
+        const auto Disabled = Target.IsTemplate() ? CPF_DisableEditOnTemplate : CPF_DisableEditOnInstance;
+        return Property.HasAnyPropertyFlags(CPF_Edit) &&
+            !Property.HasAnyPropertyFlags(CPF_EditConst | CPF_Config | CPF_Transient | Disabled);
+    }
+
     bool IsActorScript(const UBlueprint& BP)
     {
         return BP.ParentClass && BP.BlueprintType == BPTYPE_Normal;
@@ -55,12 +69,68 @@ namespace BlueprintScript
             FProperty* P;
             bool Writable;
             USCS_Node* InheritedNode;
-            FStructProperty* Transform = nullptr;
+            FStructProperty* Struct = nullptr;
             bool Complex = false;
             TSharedPtr<Values::FPending> Pending;
+            TOptional<FScriptCollisionDefaults> CollisionEdit;
+            FObjectProperty* Nested = nullptr;
+            FObjectProperty* Dynamic = nullptr;
+            TSharedPtr<InlineObjects::FPlan> Tree;
+
+            Values::Json Snapshot(UObject* Owner) const
+            {
+                return InlineObjects::FWriter().Read(Owner,Dynamic);
+            }
+
+            UObject* OwnerOfField(UObject* Owner) const
+            {
+                return Nested ? Nested->GetObjectPropertyValue_InContainer(Owner) : Owner;
+            }
+
             void* Container(UObject* Owner) const
             {
-                return Transform ? Transform->ContainerPtrToValuePtr<void>(Owner) : Owner;
+                UObject* FieldOwner = OwnerOfField(Owner);
+                return Struct ? Struct->ContainerPtrToValuePtr<void>(FieldOwner) : FieldOwner;
+            }
+
+            bool IsCollision() const
+            {
+                const auto* Property = CastField<FStructProperty>(P);
+                return Property && Property->Struct == FBodyInstance::StaticStruct();
+            }
+
+            FBodyInstance& Body(UObject* Owner) const
+            {
+                return *P->ContainerPtrToValuePtr<FBodyInstance>(Owner);
+            }
+
+            bool DiffersFromParent() const
+            {
+                if (Dynamic)
+                {
+                    auto A = Snapshot(Object), B = Snapshot(Base);
+                    return A && B && *A!=*B;
+                }
+                if (IsCollision()) return FScriptCollisionDefaults(Body(Object)) != FScriptCollisionDefaults(Body(Base));
+                return !P->Identical_InContainer(Container(Object), Container(Base));
+            }
+
+            void Inherit() const
+            {
+                if (Dynamic)
+                {
+                    InlineObjects::FPlan Plan;
+                    if (Plan.Prepare(Object,Dynamic,Snapshot(Base))) Plan.Apply(Object,Dynamic);
+                    return;
+                }
+                if (IsCollision())
+                    FScriptCollisionDefaults(Body(Base)).Apply(Body(Object));
+                else if (!Struct && Object->IsA<AActor>() && P->GetFName() == TEXT("bReplicates"))
+                    CastChecked<AActor>(Object)->SetReplicates(CastChecked<AActor>(Base)->GetIsReplicated());
+                else if (auto* Mesh = Cast<UStaticMeshComponent>(Object); Mesh && P->GetFName() == TEXT("StaticMesh"))
+                    Mesh->SetStaticMesh(CastChecked<UStaticMeshComponent>(Base)->GetStaticMesh());
+                else
+                    P->CopyCompleteValue_InContainer(Container(Object), Container(Base));
             }
         };
         using FTargets = TMap<FString,TMap<FString,FTarget>>;
@@ -77,18 +147,69 @@ namespace BlueprintScript
                 auto& Group = Result.Add(Key);
                 for (TFieldIterator<FProperty> It(Base->GetClass()); It; ++It)
                 {
-                    if (!It->HasAnyPropertyFlags(CPF_Edit) || It->ArrayDim != 1 ||
-                        It->HasAnyPropertyFlags(CPF_EditConst | CPF_Config | CPF_DisableEditOnTemplate | CPF_Transient)) continue;
+                    if (It->ArrayDim != 1 || !IsScriptFieldEditable(*O,**It)) continue;
+                    const bool Component = !Key.IsEmpty();
+                    if (Component && It->HasAnyPropertyFlags(CPF_InstancedReference | CPF_ContainsInstancedReference))
+                    {
+                        auto* Nested = CastField<FObjectProperty>(*It);
+                        if (!Nested) continue;
+                        auto* Current = Nested->GetObjectPropertyValue_InContainer(O);
+                        auto* Original = Nested->GetObjectPropertyValue_InContainer(Base);
+                        if (InlineObjects::Slot(Nested) && (!Original || !Original->HasAnyFlags(RF_DefaultSubObject)) &&
+                            (!Current || !Current->HasAnyFlags(RF_DefaultSubObject)))
+                        {
+                            FTarget Target{O,Base,Nested,Writable,InheritedNode};
+                            Target.Dynamic = Nested;
+                            Group.Add(Nested->GetName(),MoveTemp(Target));
+                            continue;
+                        }
+                        if (!Current || !Original || !Current->HasAnyFlags(RF_DefaultSubObject) ||
+                            !Original->HasAnyFlags(RF_DefaultSubObject) || Current->GetClass()!=Original->GetClass() ||
+                            Current->GetOuter()!=O || Original->GetOuter()!=Base) continue;
+                        for (TFieldIterator<FProperty> Field(Current->GetClass()); Field; ++Field)
+                        {
+                            if (!IsScriptFieldEditable(*Current,**Field) ||
+                                Field->HasAnyPropertyFlags(CPF_InstancedReference|CPF_ContainsInstancedReference) ||
+                                Field->IsA<FObjectProperty>() || Values::TypeOf(*Field).IsEmpty()) continue;
+                            FTarget Target{O,Base,*Field,Writable,InheritedNode,nullptr,true};
+                            Target.Nested = Nested;
+                            Group.Add(Nested->GetName()+TEXT(".")+Field->GetName(),MoveTemp(Target));
+                        }
+                        continue;
+                    }
                     if (It->IsA<FBoolProperty>() || It->IsA<FIntProperty>() || It->IsA<FFloatProperty>() || It->IsA<FDoubleProperty>())
                         Group.Add(It->GetName(), FTarget{O, Base, *It, Writable, InheritedNode});
                     else if (auto* Struct = CastField<FStructProperty>(*It))
                     {
-                        if (Values::TypeOf(Struct).IsEmpty()) continue;
-                        for (TFieldIterator<FNumericProperty> Axis(Struct->Struct); Axis; ++Axis)
-                            Group.Add(Struct->GetName()+TEXT(".")+Axis->GetName(),
-                                FTarget{O, Base, *Axis, Writable, InheritedNode, Struct});
+                        if (Struct->Struct == FBodyInstance::StaticStruct() && O->IsA<UPrimitiveComponent>())
+                            Group.Add(It->GetName(), FTarget{O, Base, Struct, Writable, InheritedNode});
+                        else if (const bool EditableFields = Values::IsEditableDefaultStruct(*Struct->Struct);
+                            EditableFields || !Values::TypeOf(Struct).StartsWith(TEXT("BS.Struct<")))
+                        {
+                            for (TFieldIterator<FProperty> Field(Struct->Struct); Field; ++Field)
+                            {
+                                const bool Enum = Values::DefaultEnum(*Field) != nullptr;
+                                if (EditableFields && !IsScriptFieldEditable(*O,**Field)) continue;
+                                if (!Enum && !Field->IsA<FBoolProperty>() && !Field->IsA<FFloatProperty>() &&
+                                    !Field->IsA<FDoubleProperty>() && !Field->IsA<FIntProperty>()) continue;
+                                Group.Add(Struct->GetName()+TEXT(".")+Field->GetName(),
+                                    FTarget{O, Base, *Field, Writable, InheritedNode, Struct, Enum});
+                            }
+                        }
+                        else if (Component)
+                            Group.Add(It->GetName(),FTarget{O,Base,*It,Writable,InheritedNode,nullptr,true});
                     }
-                    else if (!Values::TypeOf(*It).IsEmpty())
+                    else if (const auto* Object = CastField<FObjectProperty>(*It); Component && Object)
+                    {
+                        const auto IsPersistent = [Object](const UObject* Owner)
+                        {
+                            const UObject* Value = Object->GetObjectPropertyValue_InContainer(Owner);
+                            return !Value || Value->IsAsset() || Value->IsA<UClass>();
+                        };
+                        if (IsPersistent(O) && IsPersistent(Base))
+                            Group.Add(It->GetName(),FTarget{O,Base,*It,Writable,InheritedNode,nullptr,true});
+                    }
+                    else if (!It->IsA<FObjectProperty>() && (Values::DefaultEnum(*It) || !Values::TypeOf(*It).IsEmpty()))
                         Group.Add(It->GetName(),FTarget{O,Base,*It,Writable,InheritedNode,nullptr,true});
                 }
             };
@@ -131,24 +252,42 @@ namespace BlueprintScript
                 for (auto& Item : Group.Value)
                 {
                     auto& T = Item.Value;
+                    if (T.Dynamic)
+                    {
+                        auto Value = T.Tree ? T.Tree->Source : T.Snapshot(T.Object);
+                        auto Parent = T.Snapshot(T.Base);
+                        if (Value && Parent && *Value!=*Parent) Values->SetField(Item.Key,Value);
+                        continue;
+                    }
+                    if (T.IsCollision())
+                    {
+                        const auto Collision = T.CollisionEdit.Get(FScriptCollisionDefaults(T.Body(T.Object)));
+                        if (Collision != FScriptCollisionDefaults(T.Body(T.Base)))
+                            Values->SetField(Item.Key, Collision.Encode());
+                        continue;
+                    }
+                    auto Set = [&](const TSharedPtr<FJsonValue>& Value)
+                    {
+                        if (T.Struct || T.Nested)
+                        {
+                            const FString Name = T.Nested ? T.Nested->GetName() : T.Struct->GetName();
+                            if (!Values->HasField(Name)) Values->SetObjectField(Name,MakeShared<FJsonObject>());
+                            Values->GetObjectField(Name)->SetField(T.P->GetName(),Value);
+                        }
+                        else Values->SetField(Item.Key,Value);
+                    };
                     if (T.Complex)
                     {
-                        const void* Data=T.Pending ? T.Pending->Data : T.P->ContainerPtrToValuePtr<void>(T.Object);
-                        if (!T.P->Identical(Data,T.P->ContainerPtrToValuePtr<void>(T.Base)))
-                            Values->SetField(Item.Key,BlueprintScript::Values::Encode(T.P,Data));
+                        const void* Data=T.Pending ? T.Pending->Data : T.P->ContainerPtrToValuePtr<void>(T.Container(T.Object));
+                        if (!T.P->Identical(Data,T.P->ContainerPtrToValuePtr<void>(T.Container(T.Base))))
+                            Set(BlueprintScript::Values::Encode(T.P,Data));
                         continue;
                     }
                     const double* Edit = Updates.Find(&T);
                     double V = Edit ? *Edit : Read(T.P,T.Container(T.Object));
                     if (V == Read(T.P,T.Container(T.Base))) continue;
-                    if (T.Transform)
-                    {
-                        const FString Name = T.Transform->GetName();
-                        if (!Values->HasField(Name)) Values->SetObjectField(Name,MakeShared<FJsonObject>());
-                        Values->GetObjectField(Name)->SetNumberField(T.P->GetName(),V);
-                    }
-                    else if (T.P->IsA<FBoolProperty>()) Values->SetBoolField(Item.Key,V != 0);
-                    else Values->SetNumberField(Item.Key,V);
+                    if (T.P->IsA<FBoolProperty>()) Set(MakeShared<FJsonValueBoolean>(V != 0));
+                    else Set(MakeShared<FJsonValueNumber>(V));
                 }
                 if (!Values->Values.Num()) continue;
                 if (Group.Key.IsEmpty()) Overrides->SetObjectField(TEXT("properties"),Values);
@@ -218,6 +357,8 @@ namespace BlueprintScript
                     }
                 }
             }
+            const FString Settings = ClassSettingsSource(BP,!ParentType.StartsWith(TEXT("UE.")));
+            if (!Settings.IsEmpty()) Lines.Add(Settings);
             FString Header = TEXT("export default class ") + Name + TEXT(" extends ") + ParentType;
             TArray<FString> Interfaces;
             for (const auto& Interface : BP.ImplementedInterfaces)
@@ -312,7 +453,33 @@ namespace BlueprintScript
                 }
                 BeginMember();
                 const bool Editable = !(Var.PropertyFlags & CPF_DisableEditOnInstance);
-                Lines.Add(Editable ? TEXT("\t@BS.Property({ editable: true })") : TEXT("\t@BS.Property()"));
+                auto Options = MakeShared<FJsonObject>();
+                if (Editable) Options->SetBoolField(TEXT("editable"),true);
+                if (Var.PropertyFlags & CPF_BlueprintReadOnly) Options->SetBoolField(TEXT("readOnly"),true);
+                if (Var.HasMetaData(FBlueprintMetadata::MD_Private) && Var.GetMetaData(FBlueprintMetadata::MD_Private).ToBool())
+                    Options->SetBoolField(TEXT("private"),true);
+                if (Var.PropertyFlags & CPF_Net)
+                {
+                    if (Var.RepNotifyFunc.IsNone()) Options->SetBoolField(TEXT("replicated"),true);
+                    else Options->SetStringField(TEXT("repNotify"),Var.RepNotifyFunc.ToString());
+                    if (Var.ReplicationCondition != COND_None)
+                        Options->SetStringField(TEXT("replicationCondition"),
+                            StaticEnum<ELifetimeCondition>()->GetNameStringByValue(Var.ReplicationCondition.GetValue()));
+                }
+                const FString Category = Var.Category.ToString();
+                if (!Category.IsEmpty() && Category != TEXT("Default")) Options->SetStringField(TEXT("category"),Category);
+                if (Var.HasMetaData(TEXT("Tooltip"))) Options->SetStringField(TEXT("tooltip"),Var.GetMetaData(TEXT("Tooltip")));
+                if (Var.HasMetaData(TEXT("ExposeOnSpawn")) && Var.GetMetaData(TEXT("ExposeOnSpawn")).ToBool())
+                    Options->SetBoolField(TEXT("exposeOnSpawn"),true);
+                for (const auto& Key : {TEXT("ClampMin"),TEXT("ClampMax")})
+                {
+                    double Number;
+                    if (Var.HasMetaData(Key) && LexTryParseString(Number,*Var.GetMetaData(Key)) && FMath::IsFinite(Number))
+                        Options->SetNumberField(Key[5] == 'M' && Key[6] == 'i' ? TEXT("clampMin") : TEXT("clampMax"), Number);
+                }
+                Lines.Add(Options->Values.IsEmpty() ? TEXT("\t@BS.Property()") :
+                    Editable && Options->Values.Num() == 1 ? TEXT("\t@BS.Property({ editable: true })") :
+                    TEXT("\t@BS.Property(") + Values::Literal(MakeShared<FJsonValueObject>(Options)) + TEXT(")"));
                 FString Prefix = TEXT("\t") + Var.VarName.ToString() + TEXT(": ") + Type + TEXT(" = ");
                 FString Unset = TEXT("\t") + Var.VarName.ToString() + TEXT("!: ") + Type + TEXT(";");
                 Fields.Add(Lines.Num(), FFieldLine{Prop, Prefix, Unset});
@@ -396,7 +563,7 @@ namespace BlueprintScript
                 {
                     const auto& T=Item.Value;
                     if (T.Object==T.Base || (!Group.Key.IsEmpty() && !T.InheritedNode && !T.Base->HasAnyFlags(RF_DefaultSubObject))) continue;
-                    if (T.P->Identical_InContainer(T.Container(T.Object),T.Container(T.Base)))
+                    if (!T.DiffersFromParent())
                         Following.FindOrAdd(Group.Key).Add(Item.Key);
                 }
         }
@@ -413,11 +580,10 @@ namespace BlueprintScript
                     auto* Defaults=Child->GeneratedClass->GetDefaultObject();
                     if (!Keys->Contains(Item.Key) || T.Object==T.Base ||
                         (T.Object!=Defaults && !T.Object->IsIn(Child->GeneratedClass) && !T.Object->IsIn(Defaults))) continue;
-                    void* To=T.Container(T.Object);
-                    void* From=T.Container(T.Base);
-                    if (T.P->Identical_InContainer(To,From)) continue;
+                    if (!T.DiffersFromParent()) continue;
                     T.Object->Modify();
-                    T.P->CopyCompleteValue_InContainer(To,From);
+                    if (T.Nested) T.OwnerOfField(T.Object)->Modify();
+                    T.Inherit();
                     Child->MarkPackageDirty();
                     if (Propagated) Propagated->Add(Child);
                 }
@@ -524,10 +690,64 @@ namespace BlueprintScript
         }
     }
 
+    static UBlueprint* CompilePreview = nullptr;
+
+    bool CheckScriptDraft(UBlueprint& BP, FScriptDocument& Doc)
+    {
+        Doc.Problem = FText::GetEmpty();
+        if (CompilePreview || !Doc.bLoaded || Doc.bConflict || Doc.Path != BoundPath(BP) || !IsActorScript(BP))
+        {
+            Doc.Problem = Label(TEXT("请检查脚本绑定或磁盘冲突。"), TEXT("Check script binding or disk conflicts."));
+            return false;
+        }
+        const FString Name = FPaths::GetBaseFilename(Doc.Path);
+        TSharedPtr<FJsonObject> Plan;
+        TMap<int32, ActorFields::FFieldLine> Fields;
+        if (!PlanSource(BP, ActorFields::Describe(BP, Name, Fields), Doc.Text, true, Plan, Doc.Problem,
+            false,false,Doc.Path)) return false;
+        if (BP.Status != BS_UpToDate && BP.Status != BS_UpToDateWithWarnings)
+        {
+            Doc.Problem = Label(TEXT("请先编译蓝图。"), TEXT("Compile the Blueprint first."));
+            return false;
+        }
+        UPackage* Package = CreatePackage(*(TEXT("/Temp/BlueprintScript/") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT("/") + BP.GetName()));
+        Package->SetFlags(RF_Transient);
+        UBlueprint* Copy = DuplicateObject<UBlueprint>(&BP, Package, BP.GetFName());
+        ON_SCOPE_EXIT { Package->SetDirtyFlag(false); if (Copy) Copy->ClearFlags(RF_Standalone); };
+        if (!Copy || !Copy->GeneratedClass || Copy->GeneratedClass == BP.GeneratedClass)
+        {
+            Doc.Problem = Label(TEXT("无法创建蓝图检查副本。"), TEXT("Cannot isolate Blueprint for validation."));
+            return false;
+        }
+        Copy->SetFlags(RF_Transient);
+        // DuplicateTransient excludes this saved class setting from DuplicateObject.
+        Copy->BlueprintDisplayName = BP.BlueprintDisplayName;
+        FMetaData::CopyMetadata(&BP, Copy);
+        TGuardValue<UBlueprint*> Guard(CompilePreview, Copy);
+        FScriptDocument Draft = Doc;
+        Draft.Baseline = Draft.Text;
+        if (!SyncActor(*Copy, Draft, EActorTransfer::Load))
+        {
+            Doc.Problem = Draft.Problem;
+            return false;
+        }
+        FCompilerResultsLog Results;
+        FKismetEditorUtilities::CompileBlueprint(Copy, EBlueprintCompileOptions::SkipSave, &Results);
+        if (Results.NumErrors || (Copy->Status != BS_UpToDate && Copy->Status != BS_UpToDateWithWarnings))
+        {
+            Doc.Problem = Label(TEXT("蓝图编译失败。"), TEXT("Blueprint compilation failed."));
+            for (const auto& Message : Results.Messages)
+                if (Message->GetSeverity() == EMessageSeverity::Error) { Doc.Problem = Message->ToText(); break; }
+            return false;
+        }
+        return true;
+    }
+
     bool SyncActor(UBlueprint& BP, FScriptDocument& Doc, EActorTransfer Direction, bool KeepBlueprintGraphs)
     {
         using namespace ActorFields;
-        if (!IsActorScript(BP) || !Doc.bLoaded || Doc.bConflict || Doc.Dirty() || Doc.Path != BoundPath(BP)) return false;
+        if (!IsActorScript(BP) || !Doc.bLoaded || Doc.bConflict || Doc.Dirty() ||
+            (&BP != CompilePreview && Doc.Path != BoundPath(BP))) return false;
         if (BP.Status != BS_UpToDate && BP.Status != BS_UpToDateWithWarnings)
         {
             Doc.Problem = Label(TEXT("请先编译蓝图。"), TEXT("Compile the Blueprint first."));
@@ -554,10 +774,11 @@ namespace BlueprintScript
             return true;
         }
 
-        auto Reject = [&]()
+        auto Reject = [&](const FString& Detail = FString())
         {
             Doc.Problem = Label(TEXT("同步已取消。请检查双向冲突或不支持的修改。"),
                 TEXT("Sync cancelled. Check conflicting edits or unsupported changes."));
+            if (!Detail.IsEmpty()) Doc.Problem = FText::FromString(Doc.Problem.ToString() + TEXT(" ") + Detail);
             return false;
         };
         TMap<int32,FFieldLine> Fields;
@@ -588,14 +809,31 @@ namespace BlueprintScript
             if (!PlanSource(BP,Doc.SyncedBody,Doc.Text,true,Check,Doc.Problem) ||
                 Check->GetBoolField(TEXT("structure")) || Check->GetBoolField(TEXT("graphChanged")) ||
                 Check->GetBoolField(TEXT("graphDataChanges"))) return Reject();
-            if (!Check->HasField(TEXT("overrides")) &&
+            if (!Check->HasField(TEXT("classEdit")) && !Check->HasField(TEXT("overrides")) &&
                 Check->GetStringField(TEXT("body")).Equals(Doc.SyncedBody,ESearchCase::CaseSensitive)) return Export(Current);
             // Compilation may refresh graph references while the script edits a default value.
             bKeepBlueprintGraphs = WithoutGraphData(Current).Equals(WithoutGraphData(Doc.SyncedBody), ESearchCase::CaseSensitive);
             if (!bKeepBlueprintGraphs) return Reject();
         }
         TSharedPtr<FJsonObject> Plan;
-        if (!PlanSource(BP,Current,InputSource,true,Plan,Doc.Problem,false,bKeepBlueprintGraphs)) return false;
+        // Also validate script-only logic when the class header is unchanged, including
+        // offline imports. A preview has already checked the same in-memory input.
+        const bool CheckLogic = &BP!=CompilePreview && !Pending;
+        if (!PlanSource(BP,Current,InputSource,true,Plan,Doc.Problem,false,bKeepBlueprintGraphs,
+            CheckLogic ? Doc.Path : FString(),true)) return false;
+        if (Plan->HasField(TEXT("classEdit")))
+        {
+            if (&BP!=CompilePreview && !KeepBlueprintGraphs && !CheckScriptDraft(BP,Doc)) return false;
+            if (!ApplyClassEdit(BP,*Plan->GetObjectField(TEXT("classEdit")),Doc.Path,Doc.Problem)) return false;
+            TMap<int32,FFieldLine> Updated;
+            const FString Next = Describe(BP,Name,Updated);
+            if (!PlanSource(BP,Next,InputSource,true,Plan,Doc.Problem,false,bKeepBlueprintGraphs)) return false;
+            if (Next != Current)
+            {
+                Doc.SyncedBody = Next;
+                return SyncActor(BP,Doc,Direction,KeepBlueprintGraphs);
+            }
+        }
         if (Plan->GetBoolField(TEXT("graphChanged")))
         {
             if (!ApplyComponents(BP,Plan->GetArrayField(TEXT("nodes")),Doc.Problem)) return false;
@@ -687,7 +925,7 @@ namespace BlueprintScript
         TArray<FString> Before, After;
         Current.ParseIntoArray(Before,TEXT("\n"),false);
         Old.ParseIntoArray(After,TEXT("\n"),false);
-        if (Before.IsEmpty() || Before.Num() != After.Num()) return Reject();
+        if (Before.IsEmpty() || Before.Num() != After.Num()) return Reject(TEXT("Unexpected default declaration layout."));
         TMap<FProperty*, double> Edits;
         TArray<TSharedPtr<Values::FPending>> ComplexEdits;
         auto Targets = Collect(BP);
@@ -732,19 +970,54 @@ namespace BlueprintScript
                     }
                     else
                     {
-                        if (!Group.Value.Contains(FieldName)) return Reject();
+                        if (!Group.Value.Contains(FieldName)) return Reject(TEXT("Unsupported default: ") + FieldName);
                         Inputs.Add(FieldName,Pair.Value);
                     }
                 }
                 for (auto& Item : Group.Value)
                 {
                     auto& T = Item.Value;
+                    const auto CanEdit = [&]
+                    {
+                        return T.Writable && T.OwnerOfField(T.Object)->CanEditChange(T.Struct ? T.Struct : T.P) &&
+                            (T.Object != T.Base || T.InheritedNode);
+                    };
+                    const auto RejectField = [&](const TCHAR* Reason)
+                    {
+                        const FString Path = Group.Key.IsEmpty() ? Item.Key : Group.Key + TEXT(".") + Item.Key;
+                        Doc.Problem = FText::FromString(Path + TEXT(": ") + Reason);
+                        return false;
+                    };
+                    if (T.Dynamic)
+                    {
+                        auto Input = Inputs.FindRef(Item.Key);
+                        auto CurrentTree = T.Snapshot(T.Object);
+                        auto Desired = Input ? Input : T.Snapshot(T.Base);
+                        if (!CurrentTree || !Desired) return RejectField(TEXT("Unsupported external inline reference"));
+                        if (*CurrentTree==*Desired) continue;
+                        T.Tree = MakeShared<InlineObjects::FPlan>();
+                        if (!CanEdit() || !T.Tree->Prepare(T.Object,T.Dynamic,Desired))
+                            return RejectField(TEXT("Invalid inline object class, field or reference"));
+                        Updates.Add(&T,0);
+                        continue;
+                    }
+                    if (T.IsCollision())
+                    {
+                        FScriptCollisionDefaults Collision(T.Body(T.Base));
+                        if (!Collision.Parse(Inputs.FindRef(Item.Key))) return RejectField(TEXT("Invalid collision settings"));
+                        if (Collision == FScriptCollisionDefaults(T.Body(T.Object))) continue;
+                        if (!CanEdit()) return RejectField(TEXT("This collision template is not editable"));
+                        T.CollisionEdit.Emplace(MoveTemp(Collision));
+                        Updates.Add(&T,0);
+                        continue;
+                    }
                     if (T.Complex)
                     {
                         auto Temp=MakeShared<BlueprintScript::Values::FPending>(T.P);
-                        if (!Temp->Parse(Inputs.FindRef(Item.Key),T.P->ContainerPtrToValuePtr<void>(T.Base))) return Reject();
-                        if (T.P->Identical(Temp->Data,T.P->ContainerPtrToValuePtr<void>(T.Object))) continue;
-                        if (!T.Writable || (T.Object==T.Base && !T.InheritedNode)) return Reject();
+                        if (!Temp->Parse(Inputs.FindRef(Item.Key),T.P->ContainerPtrToValuePtr<void>(T.Container(T.Base))))
+                            return RejectField(TEXT("Invalid default value"));
+                        if (T.P->Identical(Temp->Data,T.P->ContainerPtrToValuePtr<void>(T.Container(T.Object)))) continue;
+                        if (!CanEdit()) return RejectField(TEXT("This default is not editable"));
                         T.Pending=Temp;
                         Updates.Add(&T,0);
                         continue;
@@ -767,7 +1040,7 @@ namespace BlueprintScript
                         }
                     }
                     if (V == Read(T.P,T.Container(T.Object))) continue;
-                    if (!T.Writable || (T.Object == T.Base && !T.InheritedNode)) return Reject();
+                    if (!CanEdit()) return RejectField(TEXT("This default is not editable"));
                     Updates.Add(&T,V);
                 }
             }
@@ -776,14 +1049,16 @@ namespace BlueprintScript
         {
             if (Before[I].Equals(After[I], ESearchCase::CaseSensitive)) continue;
             const auto* Field = Fields.Find(I);
-            if (Field && !Field->Property->IsA<FNumericProperty>() && !Field->Property->IsA<FBoolProperty>())
+            if (Field && (Values::DefaultEnum(Field->Property) ||
+                (!Field->Property->IsA<FNumericProperty>() && !Field->Property->IsA<FBoolProperty>())))
             {
                 const auto& Rows=Plan->GetArrayField(TEXT("rows"));
                 const auto* Row=Rows.FindByPredicate([&](const auto& R){
                     return R->AsObject()->GetStringField(TEXT("name"))==Field->Property->GetName();
                 });
                 auto Temp=MakeShared<Values::FPending>(Field->Property);
-                if (!Row || !Temp->Parse((*Row)->AsObject()->TryGetField(TEXT("value")))) return Reject();
+                if (!Row || !Temp->Parse((*Row)->AsObject()->TryGetField(TEXT("value"))))
+                    return Reject(TEXT("Invalid default: ") + Field->Property->GetName());
                 ComplexEdits.Add(Temp);
                 continue;
             }
@@ -872,6 +1147,11 @@ namespace BlueprintScript
                 return Reject();
             }
             T.Object = Local;
+            if (!T.OwnerOfField(Local) || (T.Nested && T.OwnerOfField(Local)->GetOuter()!=Local))
+            {
+                Cancel();
+                return Reject(TEXT("Missing local default subobject for inherited component."));
+            }
             Touched.Add(T.InheritedNode, &T);
         }
         if (Direction == EActorTransfer::Compare && !Export(FString::Join(After, TEXT("\n")))) return Cancel();
@@ -881,9 +1161,20 @@ namespace BlueprintScript
         for (const auto& Edit : ComplexEdits) Edit->Apply(Defaults);
         for (auto& Edit : Updates)
         {
-            Edit.Key->Object->Modify();
-            if (Edit.Key->Pending) Edit.Key->Pending->Apply(Edit.Key->Object);
-            else Assign(Edit.Key->Container(Edit.Key->Object), Edit.Key->P, Edit.Value);
+            auto& Target = *Edit.Key;
+            Target.Object->Modify();
+            if (Target.Nested) Target.OwnerOfField(Target.Object)->Modify();
+            if (Target.Tree) Target.Tree->Apply(Target.Object,Target.Dynamic);
+            else if (Target.CollisionEdit.IsSet()) Target.CollisionEdit->Apply(Target.Body(Target.Object));
+            else if (Target.Pending)
+            {
+                if (auto* Mesh = Cast<UStaticMeshComponent>(Target.Object); Mesh && Target.P->GetFName() == TEXT("StaticMesh"))
+                    Mesh->SetStaticMesh(Cast<UStaticMesh>(CastFieldChecked<FObjectProperty>(Target.P)->GetObjectPropertyValue(Target.Pending->Data)));
+                else Target.Pending->Apply(Target.Container(Target.Object));
+            }
+            else if (!Target.Struct && Target.Object->IsA<AActor>() && Target.P->GetFName() == TEXT("bReplicates"))
+                CastChecked<AActor>(Target.Object)->SetReplicates(Edit.Value != 0);
+            else Assign(Target.Container(Target.Object), Target.P, Edit.Value);
         }
         // Preserve unrelated overrides, including properties outside the script schema.
         for (const auto& Pair : Touched)

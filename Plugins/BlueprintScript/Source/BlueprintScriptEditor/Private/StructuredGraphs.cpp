@@ -297,6 +297,13 @@ namespace BlueprintScript
                             Template = CastChecked<UK2Node_FunctionTerminator>(Node);
                             break;
                         }
+                if (!Template && Type == TEXT("FunctionResult"))
+                {
+                    // UE omits the default result node when a function has no outputs.
+                    auto* Result = NewObject<UK2Node_FunctionResult>(&Graph, NAME_None, RF_Transient);
+                    Result->AllocateDefaultPins();
+                    return Result;
+                }
                 if (!Template || !SignatureSupported(*Template)) return nullptr;
                 auto* Node = NewObject<UK2Node_FunctionTerminator>(&Graph, Template->GetClass(), NAME_None, RF_Transient, const_cast<UK2Node_FunctionTerminator*>(Template));
                 Node->UserDefinedPins.Reset();
@@ -749,10 +756,8 @@ namespace BlueprintScript
     {
         if (Graph.Schema != K2::StaticClass() || !Graph.SubGraphs.IsEmpty()) return false;
         TArray<UK2Node_FunctionEntry*> Entries;
-        TArray<UK2Node_FunctionResult*> Results;
         Graph.GetNodesOfClass(Entries);
-        Graph.GetNodesOfClass(Results);
-        if (Entries.Num() > 1 || Results.Num() > 1) return false;
+        if (Entries.Num() > 1) return false;
         auto Nodes = MakeShared<FJsonObject>();
         auto Links = MakeShared<FJsonObject>();
         FNodes Keys = NodeKeys(Graph);
@@ -842,7 +847,7 @@ namespace BlueprintScript
             const bool bFunction = Kind != TEXT("event");
             bool bHasResult = false;
             for (const UEdGraphNode* Node : Graph.Nodes) bHasResult |= Node && Node->IsA<UK2Node_FunctionResult>();
-            if (bFunction ? Entries != 1 || (bHasResult && Results != 1) || Results > 1 : Entries != 0 || Results != 0)
+            if (bFunction ? Entries != 1 || (bHasResult && Results == 0) : Entries != 0 || Results != 0)
                 return Fail(TEXT("invalid function entry or return nodes"));
             if (const auto* Links = ObjectField(*Edit.Data, TEXT("links")))
             {

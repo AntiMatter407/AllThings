@@ -25,6 +25,7 @@ namespace BlueprintScript
         virtual FReply OnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Key) override;
         void Sync();
         FReply Save();
+        FReply CompileScript();
         FReply Reload();
         bool IsDirty() const { return Document && Document->Dirty(); }
         FScriptDocument& GetDocument() { check(Document.IsValid()); return *Document; }
@@ -47,6 +48,7 @@ namespace BlueprintScript
         void EditMethod(const FText& Value, int32 Index);
         void Changed(const FText& Text);
         FText Status() const;
+        bool bCompileSucceeded = false;
         EActiveTimerReturnType Poll(double, float);
 
         TWeakPtr<FBlueprintEditor> Host;
@@ -70,5 +72,9 @@ namespace BlueprintScript
     };
     void BeginScriptSession(TSharedPtr<FBlueprintEditor> Editor);
     void ExportSavedBlueprint(UBlueprint& BP);
+    void FlushSavedBlueprints();
+#if WITH_DEV_AUTOMATION_TESTS
+    extern TFunction<void(UBlueprint&)> OnTestScriptWritten;
+#endif
     void ClearScriptSessions();
 }

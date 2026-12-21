@@ -3,8 +3,11 @@
 #include "BlueprintScriptSettings.h"
 #include "ScriptBinding.h"
 #include "ScriptDocument.h"
+#include "ScriptNestedComponent.h"
 #include "Components/BoxComponent.h"
 #include "Components/SphereComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/SimpleConstructionScript.h"
@@ -169,6 +172,101 @@ bool FScriptComponentsTest::RunTest(const FString&)
     Child.Text.ReplaceInline(TEXT("'Mast'"),*(TEXT("'")+RootName+TEXT("'")));
     if (!Apply(Derived,Child)) return false;
     TestTrue(TEXT("Inherited to native"),Handle->bIsParentComponentNative && Handle->ParentComponentOrVariableName==FName(*RootName));
+    auto* RootComponent = Base->GeneratedClass->GetDefaultObject<AActor>()->GetRootComponent();
+    const bool OriginalVisibility = RootComponent->bHiddenInGame;
+    RootComponent->SetHiddenInGame(!OriginalVisibility);
+    if (!TestTrue(TEXT("Export native component defaults"),SyncActor(*Base,Native,EActorTransfer::Export) &&
+        Native.Text.Contains(TEXT("bHiddenInGame")))) return false;
+    RootComponent->SetHiddenInGame(OriginalVisibility);
+    if (!TestTrue(TEXT("Import native component defaults"),SyncActor(*Base,Native,EActorTransfer::Load) &&
+        RootComponent->bHiddenInGame != OriginalVisibility)) return false;
+
+    FScriptDocument MeshSource;
+    auto* MeshBP = Make(AActor::StaticClass(),MeshSource);
+    if (!MeshBP) return false;
+    MeshSource.Text.InsertAt(MeshSource.Text.Len()-2,TEXT("  @BS.RootComponent() MeshRoot = {Type:UE.StaticMeshComponent};\n"));
+    if (!Apply(MeshBP,MeshSource)) return false;
+    auto* Mesh = CastChecked<UStaticMeshComponent>(MeshBP->SimpleConstructionScript->FindSCSNode(TEXT("MeshRoot"))->ComponentTemplate);
+    auto* Cube = LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube.Cube"));
+    if (!TestNotNull(TEXT("Static mesh asset"),Cube)) return false;
+    Mesh->SetStaticMesh(Cube);
+    Mesh->SetRelativeRotation(FRotator(0,35,0));
+    Mesh->SetRelativeScale3D(FVector(1,2,3));
+    Mesh->LightingChannels.bChannel1 = true;
+    if (!TestTrue(TEXT("Export mesh reference, rotation, scale and complex settings"),
+        SyncActor(*MeshBP,MeshSource,EActorTransfer::Export) &&
+        MeshSource.Text.Contains(Cube->GetPathName()) && MeshSource.Text.Contains(TEXT("RelativeRotation")) &&
+        MeshSource.Text.Contains(TEXT("RelativeScale3D")) && MeshSource.Text.Contains(TEXT("LightingChannels")))) return false;
+    Mesh->SetStaticMesh(nullptr);
+    Mesh->SetRelativeRotation(FRotator::ZeroRotator);
+    Mesh->SetRelativeScale3D(FVector::OneVector);
+    Mesh->LightingChannels.bChannel1 = false;
+    if (!TestTrue(TEXT("Import mesh reference, rotation, scale and complex settings"),
+        SyncActor(*MeshBP,MeshSource,EActorTransfer::Load) && Mesh->GetStaticMesh()==Cube &&
+        FMath::IsNearlyEqual(Mesh->GetRelativeRotation().Yaw,35) &&
+        Mesh->GetRelativeScale3D()==FVector(1,2,3) && Mesh->LightingChannels.bChannel1)) return false;
+    FScriptDocument NestedSource;
+    auto* NestedBP = Make(AActor::StaticClass(),NestedSource);
+    if (!NestedBP) return false;
+    NestedSource.Text.InsertAt(NestedSource.Text.Len()-2,
+        TEXT("  @BS.RootComponent() SettingsRoot = {Type:UE.ScriptNestedComponent};\n"));
+    if (!Apply(NestedBP,NestedSource)) return false;
+    auto* Nested = CastChecked<UScriptNestedComponent>(
+        NestedBP->SimpleConstructionScript->FindSCSNode(TEXT("SettingsRoot"))->ComponentTemplate);
+    auto* Settings = Nested->Settings.Get();
+    Settings->Threshold = 42;
+    if (!TestTrue(TEXT("Export nested native subobject field"),
+        SyncActor(*NestedBP,NestedSource,EActorTransfer::Export) &&
+        NestedSource.Text.Contains(TEXT("Settings")) && NestedSource.Text.Contains(TEXT("Threshold")) &&
+        NestedSource.Text.Contains(TEXT("42")))) return false;
+    Settings->Threshold = 2;
+    if (!TestTrue(TEXT("Reload nested value without replacing the subobject"),
+        SyncActor(*NestedBP,NestedSource,EActorTransfer::Load) &&
+        Nested->Settings == Settings && Settings->Threshold == 42 &&
+        GetDefault<UScriptNestedComponent>()->Settings->Threshold == 2)) return false;
+    auto Transfer = [&](EActorTransfer Direction)
+    {
+        return SyncActor(*NestedBP,NestedSource,Direction);
+    };
+    auto* Data = NewObject<UScriptNestedComponentData>(Nested);
+    Nested->DynamicData = Data;
+    Data->Child = NewObject<UScriptNestedComponentData>(Data);
+    Data->Child->Child = NewObject<UScriptNestedDerivedData>(Data->Child);
+    Data->Link = Data->Child->Child;
+    Data->Child->Child->Link = Data;
+    Data->Child->Threshold = 17;
+    if (!TestTrue(TEXT("Export owned graph with forward and back references"),
+        Transfer(EActorTransfer::Export) && NestedSource.Text.Contains(TEXT("DynamicData.Child.Child")))) return false;
+    const FString GraphSource = NestedSource.Text;
+    Nested->DynamicData = nullptr;
+    if (!TestTrue(TEXT("Recreate dynamic root and children"),Transfer(EActorTransfer::Load) &&
+        Nested->DynamicData && Nested->DynamicData->Child && Nested->DynamicData->Child->Child)) return false;
+    auto* Restored = Nested->DynamicData.Get();
+    auto* Leaf = Restored->Child->Child.Get();
+    TestTrue(TEXT("Restore ownership, subclass and cyclic links"),Restored!=Data && Restored->GetOuter()==Nested &&
+        Restored->Child->GetOuter()==Restored && Leaf->GetOuter()==Restored->Child &&
+        Leaf->IsA<UScriptNestedDerivedData>() && Restored->Link==Leaf && Leaf->Link==Restored &&
+        Restored->Child->Threshold==17);
+    TestTrue(TEXT("No change retains identity"),Transfer(EActorTransfer::Load) && Nested->DynamicData==Restored);
+    NestedSource.Text.ReplaceInline(TEXT("DynamicData.Child.Child"),TEXT("DynamicData.Missing"));
+    TestTrue(TEXT("Dangling link rejected before replacement"),!Transfer(EActorTransfer::Load) &&
+        Nested->DynamicData==Restored && Restored->Link==Leaf);
+    NestedSource.Text = GraphSource;
+    auto* Replacement = NewObject<UScriptNestedDerivedData>(Nested);
+    Replacement->Extra = 69;
+    Nested->DynamicData = Replacement;
+    if (!TestTrue(TEXT("Export dynamic retype"),Transfer(EActorTransfer::Export) &&
+        NestedSource.Text.Contains(TEXT("Extra")) && !NestedSource.Text.Contains(TEXT("DynamicData.Child.Child")))) return false;
+    Nested->DynamicData = Restored;
+    if (!TestTrue(TEXT("Import dynamic retype"),Transfer(EActorTransfer::Load) &&
+        Cast<UScriptNestedDerivedData>(Nested->DynamicData) &&
+        CastChecked<UScriptNestedDerivedData>(Nested->DynamicData)->Extra==69)) return false;
+    Nested->DynamicData = nullptr;
+    if (!TestTrue(TEXT("Export removal by omission"),Transfer(EActorTransfer::Export) &&
+        !NestedSource.Text.Contains(TEXT("DynamicData")))) return false;
+    Nested->DynamicData = Replacement;
+    TestTrue(TEXT("Import removal without touching fixed sibling"),Transfer(EActorTransfer::Load) &&
+        !Nested->DynamicData && Nested->Settings==Settings && Settings->Threshold==42);
     Child.Text.InsertAt(Child.Text.Len()-2,TEXT("  @BS.RootComponent() Mast!: UE.SceneComponent;\n"));
     TestTrue(TEXT("Cannot shadow inherited node"),Child.Save() && !SyncActor(*Derived,Child,EActorTransfer::Load) &&
         Base->SimpleConstructionScript->FindSCSNode(TEXT("Mast"))==Boom && !Derived->SimpleConstructionScript->FindSCSNode(TEXT("Mast")));

@@ -123,6 +123,11 @@ public:
         RenamedHandle = IAssetRegistry::GetChecked().OnAssetRenamed().AddStatic(&BlueprintScript::OnAssetRenamed);
         ClassHandle = FCoreUObjectDelegates::OnObjectConstructed.AddStatic(&BlueprintScript::ObserveClass);
         auto& Kismet = FModuleManager::LoadModuleChecked<FBlueprintEditorModule>("Kismet");
+        FlushHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float)
+        {
+            BlueprintScript::FlushSavedBlueprints();
+            return true;
+        }));
         SavedHandle = UPackage::PackageSavedWithContextEvent.AddLambda(
             [](const FString&, UPackage* Package, FObjectPostSaveContext Context)
             {
@@ -154,6 +159,7 @@ public:
         if (IsRunningCommandlet()) return;
         FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
         UPackage::PackageSavedWithContextEvent.Remove(SavedHandle);
+        FTSTicker::GetCoreTicker().RemoveTicker(FlushHandle);
         BlueprintScript::ClearScriptSessions();
         FCoreUObjectDelegates::OnObjectConstructed.Remove(ClassHandle);
         if (IAssetRegistry* Registry = IAssetRegistry::Get())
@@ -172,6 +178,7 @@ private:
     FDelegateHandle CreatedHandle;
     FDelegateHandle RenamedHandle, ClassHandle;
     FDelegateHandle SavedHandle;
+    FTSTicker::FDelegateHandle FlushHandle;
     FDelegateHandle TabsHandle;
     FDelegateHandle LayoutHandle;
 };

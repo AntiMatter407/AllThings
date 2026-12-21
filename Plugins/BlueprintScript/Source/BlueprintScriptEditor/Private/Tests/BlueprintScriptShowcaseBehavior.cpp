@@ -8,12 +8,16 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
 #include "UObject/UnrealType.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/Script.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBlueprintScriptShowcaseBehavior, "BlueprintScript.ShowcaseBehavior",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FBlueprintScriptShowcaseBehavior::RunTest(const FString&)
 {
+    // This test uses an editor-owned game world without initializing gameplay.
+    FEditorScriptExecutionGuard AllowBlueprintExecution;
     UBlueprint* ParentBP = LoadObject<UBlueprint>(nullptr,
         TEXT("/Game/BlueprintScriptExamples/BP_ActorFeatureShowcase.BP_ActorFeatureShowcase"));
     UBlueprint* ChildBP = LoadObject<UBlueprint>(nullptr,
@@ -33,9 +37,29 @@ bool FBlueprintScriptShowcaseBehavior::RunTest(const FString&)
     TestEqual(TEXT("BeginPlay calls Reset on the parent"), IBlueprintScriptProbe::Execute_ProbeInteract(Parent, 0), 0);
     TestEqual(TEXT("Child Reset calls its parent and increments"), IBlueprintScriptProbe::Execute_ProbeInteract(Child, 0), 1);
 
-    struct { int32 Steps; float SecondsPerStep; float ReturnValue; } Distance{12, 0.5f, 0};
-    Parent->ProcessEvent(Parent->FindFunction(TEXT("DistanceForSteps")), &Distance);
-    TestEqual(TEXT("Distance graph computes the clamped result"), Distance.ReturnValue, 800.0f);
+    auto* Distance = Parent->FindFunction(TEXT("DistanceForSteps"));
+    if (!TestNotNull(TEXT("Find distance function"), Distance)) return false;
+    auto* Steps = FindFProperty<FIntProperty>(Distance, TEXT("steps"));
+    auto* Seconds = FindFProperty<FNumericProperty>(Distance, TEXT("secondsPerStep"));
+    auto* Result = CastField<FNumericProperty>(Distance->GetReturnProperty());
+    if (!TestNotNull(TEXT("Steps parameter"), Steps) ||
+        !TestNotNull(TEXT("Seconds parameter"), Seconds) ||
+        !TestNotNull(TEXT("Distance return parameter"), Result) ||
+        !TestTrue(TEXT("Distance uses floating point pins"), Seconds->IsFloatingPoint() && Result->IsFloatingPoint()))
+        return false;
+    FStructOnScope Parameters(Distance);
+    auto* Memory = Parameters.GetStructMemory();
+    Steps->SetPropertyValue_InContainer(Memory, 12);
+    Seconds->SetFloatingPointPropertyValue(Seconds->ContainerPtrToValuePtr<void>(Memory), 0.5);
+    Parent->ProcessEvent(Distance, Memory);
+    TestEqual(TEXT("Distance graph computes the clamped result"),
+        Result->GetFloatingPointPropertyValue(Result->ContainerPtrToValuePtr<void>(Memory)), 800.0);
+    auto* MovementEnabled = FindFProperty<FBoolProperty>(Parent->GetClass(), TEXT("bMovementEnabled"));
+    if (!TestNotNull(TEXT("Find movement toggle"), MovementEnabled)) return false;
+    MovementEnabled->SetPropertyValue_InContainer(Parent, false);
+    Parent->ProcessEvent(Distance, Memory);
+    TestEqual(TEXT("Disabled movement returns zero"),
+        Result->GetFloatingPointPropertyValue(Result->ContainerPtrToValuePtr<void>(Memory)), 0.0);
 
     const FObjectPropertyBase* MeshProperty = FindFProperty<FObjectPropertyBase>(Parent->GetClass(), TEXT("Mesh"));
     USceneComponent* Mesh = MeshProperty ? Cast<USceneComponent>(MeshProperty->GetObjectPropertyValue_InContainer(Parent)) : nullptr;
@@ -43,6 +67,9 @@ bool FBlueprintScriptShowcaseBehavior::RunTest(const FString&)
     bool bHidden = true;
     Parent->ProcessEvent(Parent->FindFunction(TEXT("SetMeshHidden")), &bHidden);
     TestTrue(TEXT("Graph uses the mesh component"), Mesh->bHiddenInGame);
+    bHidden = false;
+    Parent->ProcessEvent(Parent->FindFunction(TEXT("SetMeshHidden")), &bHidden);
+    TestFalse(TEXT("Graph restores mesh visibility"), Mesh->bHiddenInGame);
     return !HasAnyErrors();
 }
 

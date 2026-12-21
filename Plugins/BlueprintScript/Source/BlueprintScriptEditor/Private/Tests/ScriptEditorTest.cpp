@@ -1,6 +1,10 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "SScriptEditor.h"
+#include "ScriptAccessActor.h"
+#include "Editor.h"
+#include "Engine/World.h"
+#include "HAL/PlatformFileManager.h"
 #include "BlueprintScriptSettings.h"
 #include "ActorScript.h"
 #include "BlueprintEditor.h"
@@ -23,6 +27,31 @@
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Text/SMultiLineEditableText.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FScriptAccessTest, "BlueprintScript.P4.ClassAccess",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FScriptAccessTest::RunTest(const FString&)
+{
+    using namespace BlueprintScript;
+    UWorld* World = GEditor->GetEditorWorldContext().World();
+    if (!World) return false;
+    FActorSpawnParameters Spawn;
+    Spawn.ObjectFlags = RF_Transient;
+    auto* Instance = World->SpawnActor<AScriptAccessActor>(Spawn);
+    if (!Instance) return false;
+    ON_SCOPE_EXIT { World->DestroyActor(Instance); };
+    const auto* Template = GetDefault<AScriptAccessActor>();
+    for (const FName Name : {FName(TEXT("InstanceValue")),FName(TEXT("TemplateValue"))})
+    {
+        auto* Field = Template->GetClass()->FindPropertyByName(Name);
+        if (!TestNotNull(TEXT("Reflected test property"),Field)) return false;
+        const bool InstanceOnly = Name == TEXT("InstanceValue");
+        TestEqual(TEXT("Instance permissions"),IsScriptFieldEditable(*Instance,*Field),InstanceOnly);
+        TestEqual(TEXT("CDO permissions"),IsScriptFieldEditable(*Template,*Field),!InstanceOnly);
+    }
+    return !HasAnyErrors();
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FScriptSessionTest, "BlueprintScript.P2.Session",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -77,14 +106,74 @@ bool FScriptSessionTest::RunTest(const FString&)
     TestTrue(TEXT("Autosave isolated"),UPackage::SavePackage(Package,BP,*AssetFile,Args) &&
         FFileHelper::LoadFileToString(Disk,*File) && Disk == Source);
     Args.SaveFlags = SAVE_None;
-    TestTrue(TEXT("Asset save exports"),UPackage::SavePackage(Package,BP,*AssetFile,Args) &&
+    if (!UPackage::SavePackage(Package,BP,*AssetFile,Args)) return false;
+    Actor->InitialLifeSpan=42;
+    Package->SetDirtyFlag(true);
+    FlushSavedBlueprints();
+    TestTrue(TEXT("Post-save changes are not exported"), FFileHelper::LoadFileToString(Disk,*File) && Disk==Source);
+    Actor->InitialLifeSpan=36;
+    if (!UPackage::SavePackage(Package,BP,*AssetFile,Args)) return false;
+    ExportSavedBlueprint(*BP);
+    FlushSavedBlueprints();
+    TestTrue(TEXT("Asset save exports"),
         FFileHelper::LoadFileToString(Disk,*File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 36")));
-    Disk.ReplaceInline(TEXT("\"InitialLifeSpan\": 36"), TEXT("\"InitialLifeSpan\": 48"));
+    {
+        const FString OtherName = Name + TEXT("_Other");
+        auto* OtherPackage = CreatePackage(*(TEXT("/Game/") + OtherName));
+        auto* Other = FKismetEditorUtilities::CreateBlueprint(AActor::StaticClass(),OtherPackage,*OtherName,
+            BPTYPE_Normal,UBlueprint::StaticClass(),UBlueprintGeneratedClass::StaticClass());
+        if (!Other) return false;
+        const FString OtherFile = FPaths::GetPath(File) / (OtherName + TEXT("_Script.ts"));
+        if (!FFileHelper::SaveStringToFile(ActorSource(*Other,OtherName+TEXT("_Script")),*OtherFile)) return false;
+        OtherPackage->SetDirtyFlag(false);
+        auto OtherEditor = Kismet.CreateBlueprintEditor(EToolkitMode::Standalone,nullptr,Other,false);
+        ON_SCOPE_EXIT {
+            OnTestScriptWritten = nullptr;
+            OtherEditor->CloseWindow(EAssetEditorCloseReason::AssetEditorHostClosed);
+            IFileManager::Get().Delete(*OtherFile);
+        };
+        BeginScriptSession(StaticCastSharedRef<FBlueprintEditor>(OtherEditor));
+        int32 FirstWrites = 0, OtherWrites = 0;
+        OnTestScriptWritten = [&](UBlueprint& Written)
+        {
+            if (&Written != BP && &Written != Other) return;
+            UBlueprint* Next = &Written == BP ? Other : BP;
+            if (&Written == BP) ++FirstWrites;
+            else ++OtherWrites;
+            Next->GeneratedClass->GetDefaultObject<AActor>()->InitialLifeSpan += 1;
+            ExportSavedBlueprint(*Next);
+            ExportSavedBlueprint(*Next);
+            FlushSavedBlueprints();
+        };
+        auto& Files = FPlatformFileManager::Get().GetPlatformFile();
+        Actor->InitialLifeSpan = 37;
+        if (!Files.SetReadOnly(*File,true)) return false;
+        ON_SCOPE_EXIT { Files.SetReadOnly(*File,false); };
+        ExportSavedBlueprint(*BP);
+        FlushSavedBlueprints();
+        FString Unchanged;
+        TestTrue(TEXT("Read-only failure preserves script"),FirstWrites==0 &&
+            FFileHelper::LoadFileToString(Unchanged,*File) && Unchanged==Disk);
+        if (!Files.SetReadOnly(*File,false)) return false;
+        ExportSavedBlueprint(*BP);
+        FlushSavedBlueprints();
+        TestTrue(TEXT("Retry writes only A"),FirstWrites==1 && OtherWrites==0);
+        FlushSavedBlueprints();
+        FlushSavedBlueprints();
+        FString OtherDisk;
+        TestTrue(TEXT("A to B to A writes once each"),FirstWrites==1 && OtherWrites==1 &&
+            FFileHelper::LoadFileToString(OtherDisk,*OtherFile) && OtherDisk.Contains(TEXT("\"InitialLifeSpan\": 1")));
+        TestTrue(TEXT("No recursive write to A"),FFileHelper::LoadFileToString(Disk,*File) &&
+            Disk.Contains(TEXT("\"InitialLifeSpan\": 37")));
+    }
+    Disk.ReplaceInline(TEXT("\"InitialLifeSpan\": 37"), TEXT("\"InitialLifeSpan\": 48"));
     FFileHelper::SaveStringToFile(Disk,*File);
     Actor->InitialLifeSpan = 60;
     Package->SetDirtyFlag(true);
     FString Preserved;
-    TestTrue(TEXT("Independent disk edits preserved on asset save"),UPackage::SavePackage(Package,BP,*AssetFile,Args) &&
+    if (!UPackage::SavePackage(Package,BP,*AssetFile,Args)) return false;
+    FlushSavedBlueprints();
+    TestTrue(TEXT("Independent disk edits preserved on asset save"),
         FFileHelper::LoadFileToString(Preserved,*File) && Preserved == Disk && Actor->InitialLifeSpan == 60);
     return !HasAnyErrors();
 }
@@ -135,6 +224,7 @@ bool FScriptSaveSyncTest::RunTest(const FString&)
 
     Actor->InitialLifeSpan = 15;
     if (!TestTrue(TEXT("Save Blueprint syncs script"), UPackage::SavePackage(Package, BP, *AssetFile, Args))) return false;
+    FlushSavedBlueprints();
     FString Disk;
     TestTrue(TEXT("Saved Blueprint updates memory script"),
         Doc.Text.Contains(TEXT("\"InitialLifeSpan\": 15")) && !Panel->IsDirty());
@@ -156,10 +246,24 @@ bool FScriptSaveSyncTest::RunTest(const FString&)
     TestTrue(TEXT("Script memory survives closing the tab"),
         Panel->IsDirty() && Doc.Text.Contains(TEXT("\"InitialLifeSpan\": 25")) &&
         FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 15")));
+    const FString ValidDraft = Doc.Text;
+    Doc.Text += TEXT("\nconst bad = ;");
+    Panel->CompileScript();
+    TestTrue(TEXT("Compile reports syntax error without saving"), !Doc.Problem.IsEmpty() && Panel->IsDirty() &&
+        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 15")));
+    Panel->Save();
+    TestTrue(TEXT("Saving does not require compilation"), !Panel->IsDirty() &&
+        FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("const bad")));
+    Doc.Text = ValidDraft;
+    Panel->CompileScript();
+    TestTrue(TEXT("Compile leaves draft, disk and live Blueprint alone"), Doc.Problem.IsEmpty() && Panel->IsDirty() &&
+        Actor->InitialLifeSpan == 15 && FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("const bad")));
     Panel->Save();
     TestTrue(TEXT("Save Script updates disk script"),
         FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 25")));
-    TestTrue(TEXT("Save Script updates memory Blueprint without saving the asset"),
+    TestTrue(TEXT("Save leaves memory Blueprint alone"), Actor->InitialLifeSpan == 15 && !Panel->IsDirty());
+    Panel->Reload();
+    TestTrue(TEXT("Explicit load updates memory Blueprint"),
         Actor->InitialLifeSpan == 25 && Package->IsDirty() && !Panel->IsDirty());
     TArray<uint8> BlueprintAfterScriptSave;
     FFileHelper::LoadFileToArray(BlueprintAfterScriptSave, *AssetFile);
@@ -168,6 +272,7 @@ bool FScriptSaveSyncTest::RunTest(const FString&)
     Actor->InitialLifeSpan = 35;
     if (!TestTrue(TEXT("Save Blueprint after script save"),
         UPackage::SavePackage(Package, BP, *AssetFile, Args))) return false;
+    FlushSavedBlueprints();
     TestTrue(TEXT("Save Blueprint updates disk and memory script"),
         FFileHelper::LoadFileToString(Disk, *File) && Disk.Contains(TEXT("\"InitialLifeSpan\": 35")) &&
         Doc.Text.Contains(TEXT("\"InitialLifeSpan\": 35")) && !Panel->IsDirty());

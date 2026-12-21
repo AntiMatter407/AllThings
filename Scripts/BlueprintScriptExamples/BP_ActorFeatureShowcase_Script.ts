@@ -69,6 +69,8 @@ export default class BP_ActorFeatureShowcase_Script extends UE.Actor implements 
 		Socket: "Grip",
 	};
 
+	// hfgh
+
 	@BS.Property({ editable: true })
 	Speed: BS.float = 160;
 

@@ -2,10 +2,22 @@
 declare module "ue" {
 	export class Object {}
 	export class Actor extends Object {
-		InitialLifeSpan: number;
+		readonly InitialLifeSpan: number;
+		bCanBeDamaged: boolean;
+		readonly bReplicates: boolean;
+		readonly bReplicateMovement: boolean;
+		bAlwaysRelevant: boolean;
+		readonly bOnlyRelevantToOwner: boolean;
+		readonly NetDormancy: number;
+		NetUpdateFrequency: number;
+		SpawnCollisionHandlingMethod: number;
+		readonly PrimaryActorTick: object;
+		readonly ReplicatedMovement: object;
 		ReceiveBeginPlay(): void;
 	}
 	export class AIController extends Actor {}
+	export class Pawn extends Actor {}
+	export class Character extends Pawn {}
 	export class ActorComponent extends Object {}
 	export class SceneComponent extends ActorComponent { SetHiddenInGame(NewHidden: boolean, PropagateToChildren?: boolean): void }
 	export class BoxComponent extends SceneComponent {}
