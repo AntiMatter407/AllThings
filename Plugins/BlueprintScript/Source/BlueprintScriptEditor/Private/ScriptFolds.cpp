@@ -12,11 +12,12 @@ namespace BlueprintScript
         TArray<int32> Stack;
         bool Comment = false;
         TCHAR Quote = 0;
-        int32 Line = 0;
+        int32 Line = 0, LineStart = 0;
+        TArray<int32> Regions;
         for (int32 I = 0; I < Source.Len(); ++I)
         {
             const TCHAR C = Source[I], Next = I+1 < Source.Len() ? Source[I+1] : 0;
-            if (C == '\n') { ++Line; if (Quote != '\x60') Quote = 0; continue; }
+            if (C == '\n') { ++Line; LineStart = I+1; if (Quote != '\x60') Quote = 0; continue; }
             if (Comment)
             {
                 if (C == '*' && Next == '/') { Comment = false; ++I; }
@@ -28,7 +29,25 @@ namespace BlueprintScript
                 else if (C == Quote) Quote = 0;
                 continue;
             }
-            if (C == '/' && Next == '/') { while (I+1 < Source.Len() && Source[I+1] != '\n') ++I; continue; }
+            if (C == '/' && Next == '/')
+            {
+                const int32 Start = I;
+                while (I+1 < Source.Len() && Source[I+1] != '\n') ++I;
+                if (!Source.Mid(LineStart,Start-LineStart).TrimStart().IsEmpty()) continue;
+                const FString Marker = Source.Mid(Start+2,I-Start-1).TrimStart();
+                auto Matches = [&](const FString& Token)
+                {
+                    return Marker.StartsWith(Token,ESearchCase::CaseSensitive) &&
+                        (Marker.Len()==Token.Len() || FChar::IsWhitespace(Marker[Token.Len()]));
+                };
+                if (Matches(TEXT("#region"))) Regions.Add(Line);
+                else if (Matches(TEXT("#endregion")) && Regions.Num())
+                {
+                    const int32 Open = Regions.Pop();
+                    if (Line > Open+1) Ends.Add(Open,Line);
+                }
+                continue;
+            }
             if (C == '/' && Next == '*') { Comment = true; ++I; continue; }
             if (C == '"' || C == '\'' || C == '\x60') { Quote = C; continue; }
             if (C == '{' || C == '[') Stack.Add(Line);
@@ -57,6 +76,7 @@ namespace BlueprintScript
             Kind = Type;
             Last = ++I;
         }
+
     }
 
     void FScriptFolds::Reset(const FString& Source)

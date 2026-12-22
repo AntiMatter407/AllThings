@@ -8,7 +8,7 @@
 
 TS 保存可读的蓝图定义，包括成员、默认值及节点之间的逻辑连接。函数签名和图逻辑写在同一个方法里。图面布局与文档视图随 `.uasset` 保存。新建资产时生成默认布局，回写已有资产时尽量复用原节点及布局。
 
-本文记录目标调整后的设计讨论和 UE 源码分析。基础的 `@BS.GraphData` 导入导出和父子样例属于已有成果。`Self`、语句式函数图以及下文的往返规则是后续设计，实施与验收状态以原有进度记录为准。 [实施方案](BlueprintScript-插件实施方案.md#原生资产生成流程分析) · [实施进度与验收](BlueprintScript-实施进度与验收.md#p4-actor-双向转换)
+本文记录原生资产与脚本转换的设计和 UE 源码分析，包含基础导入导出、语句式函数图和往返规则。 [实施方案](BlueprintScript-插件实施方案.md#原生资产生成流程分析) · [实施进度与验收](BlueprintScript-实施进度与验收.md#p4-actor-双向转换)
 
 ## 2. 原生创建、编译和保存
 
@@ -53,7 +53,7 @@ BP_ActorFeatureShowcase.uasset 对应的资产包
 
 ## 4. 用 TS 语法表达原生蓝图图表
 
-一个蓝图函数写成一个方法。签名和装饰器定义入口、参数与函数元数据，方法体直接表示图的实现。`Self` 表示当前蓝图实例，使用 `Self.Count`、`Self.Reset()` 和 `Self.Mesh.SetVisibility(true)` 表达本类及继承成员、调用和组件目标。函数库调用保留反射所有者，例如 `UE.KismetMathLibrary.Min(a, b)`。`super.ReceiveBeginPlay()` 对应父级调用节点。
+一个蓝图函数写成一个方法。签名和装饰器定义入口、参数与函数元数据，方法体直接表示图的实现。TypeScript 的 `this` 表示当前蓝图实例，成员读写和调用可写成 `this.Count`、`this.Reset()` 和 `this.Mesh.SetVisibility(true)`。函数库调用保留反射所有者，例如 `UE.KismetMathLibrary.Min(a, b)`。`super.ReceiveBeginPlay()` 对应父级调用节点。
 
 | UE 原生节点 | 拟议 TS 写法 | 图中的含义 |
 | --- | --- | --- |
@@ -62,10 +62,11 @@ BP_ActorFeatureShowcase.uasset 对应的资产包
 | `Branch` | `if (condition) { … } else { … }` | `condition` 接 `Condition`，两段对应 `True` 和 `False` |
 | `Switch on Int / Enum / String / Name` | `switch (value)`、`case`、`default` | 选择引脚类型决定原生节点，每个分支映射到实际执行引脚 |
 | `Sequence` | `BS.sequence(() => { … }, () => { … })` | 各段依次对应 `Then 0`、`Then 1` 等执行引脚 |
-| 布尔 `Select` | `condition ? a : b` | 选择一个数据值输出 |
-| `Variable Get / Set` | `Self.Count`、`Self.Count = value` | 生成变量读取与写入节点 |
-| `Call Function / Call Parent Function` | `Self.Update()`、`UE.KismetMathLibrary.Min(a, b)`、`super.ReceiveBeginPlay()` | 解析实际函数归属，按输入参数与调用目标连接数据线 |
-| 继承事件、自定义事件、接口实现 | 以对应的 TS 方法描述入口和执行体 | 继承事件保留父成员引用。自定义事件保留名称与参数。函数式接口实现进入独立函数图，事件式实现归入所属事件图 |
+| `Select` | `BS.select(index, options)` | 按布尔、整数或枚举索引选择数据值 |
+| 标准循环 | `BS.forLoop`、`BS.forEach`、`BS.whileLoop` | 恢复循环体、数据引脚和 `Completed`，带中断的宏使用对应的 `WithBreak` 形式 |
+| `Variable Get / Set` | `this.Count`、`this.Count = value` | 生成变量读取与写入节点 |
+| `Call Function / Call Parent Function` | `this.Update()`、`UE.KismetMathLibrary.Min(a, b)`、`super.ReceiveBeginPlay()` | 解析实际函数归属，按输入参数与调用目标连接数据线 |
+| 事件图与入口 | 每个 `@BS.EventGraph()` 成员定义一页，内部用 `BS.event`、`BS.override`、`BS.implement` 声明入口 | 共享节点由图内局部变量引用，函数式接口实现进入独立函数图 |
 
 `switch` 采用可还原成 UE 执行出口的写法。空接的分支、可选的 `Default` 引脚、整数 `StartIndex` 和字符串大小写规则有需要时应明确记录。一个引脚输出接到多处时，可用 `const` 为该输出命名。图中两个独立的同名变量读取节点仍各有一个节点身份。复杂接线或专用节点可在方法体内保留局部的显式节点和引脚描述，使同一个方法仍然表达完整图。 [Branch 引脚](<D:/Program Files/Epic Games/UE_5.9/Engine/Source/Editor/BlueprintGraph/Private/K2Node_IfThenElse.cpp:109>) · [Switch 引脚](<D:/Program Files/Epic Games/UE_5.9/Engine/Source/Editor/BlueprintGraph/Private/K2Node_Switch.cpp:206>) · [Sequence 引脚](<D:/Program Files/Epic Games/UE_5.9/Engine/Source/Editor/BlueprintGraph/Private/K2Node_ExecutionSequence.cpp:155>)
 
@@ -74,12 +75,12 @@ BP_ActorFeatureShowcase.uasset 对应的资产包
 ```ts
 @BS.Function()
 ResolveSteps(mode: BS.int32, steps: BS.int32): BS.int32 {
-  if (Self.bMovementEnabled) {
+  if (this.bMovementEnabled) {
     switch (mode) {
       case 0:
         return steps
       case 1:
-        return UE.KismetMathLibrary.Min(steps, Self.MaxSteps)
+        return UE.KismetMathLibrary.Min(steps, this.MaxSteps)
       default:
         return 0
     }
@@ -99,18 +100,29 @@ flowchart LR
     Switch -->|Default| Fallback["返回 0"]
 ```
 
-`mode` 从函数入口接到 `Switch.Selection`。`steps` 接到 `case 0` 的返回引脚和 `Min.A`，`Self.MaxSteps` 的输出接到 `Min.B`。两个 `return 0` 对应不同的出口节点，分别来自 `Branch.False` 与 `Switch.Default`。
+`mode` 从函数入口接到 `Switch.Selection`。`steps` 接到 `case 0` 的返回引脚和 `Min.A`，`this.MaxSteps` 的输出接到 `Min.B`。两个 `return 0` 对应不同的出口节点，分别来自 `Branch.False` 与 `Switch.Default`。
 
 ### 事件图示例
 
 ```ts
-override ReceiveBeginPlay(): void {
-  super.ReceiveBeginPlay()
-  Self.OnProbeReset()
+@BS.EventGraph()
+private EventGraph(): void {
+    BS.overrides({
+        ReceiveBeginPlay: () => {
+            super.ReceiveBeginPlay();
+            this.OnProbeReset();
+        },
+    });
+
+    BS.events({
+        OnProbeReset: () => {
+            this.interactionCount = 0;
+        },
+    });
 }
 ```
 
-这段方法描述事件入口到父级调用、再到自定义事件调用的执行线。`OnProbeReset` 的事件入口按其实际归属加入事件图。一张事件图可以存放多个入口以及它们共享的节点。
+上述设计将事件图和函数图作为类中的同级元素。图内两个入口通过事件调用关联。多窗口归属、局部变量复用节点和验收范围见[事件图与事件方法](BlueprintScript-蓝图函数图双向转换方案.md#事件图与事件方法)。
 
 ## 5. 双向转换与布局保留
 
@@ -119,7 +131,7 @@ override ReceiveBeginPlay(): void {
 1. **脚本 → 蓝图。** 静态解析 TS 和 UE 反射引用，确定父类和资产依赖。先创建或更新成员声明及图签名，再建立 UE 节点与动态引脚，然后连接执行线和数据线，最后交给 UE 编译。类默认值和继承覆盖写入有效的 CDO 或组件模板，并在编译后核对结果。
 2. **蓝图 → 脚本。** 从 `UBlueprint` 和实际图读取声明、入口、节点和 `LinkedTo`，从 CDO 与模板读取有效默认值。沿执行线识别 `if`、`switch` 和 `return`，沿数据线还原参数和表达式。原图中汇合的路径可以用共用的后续语句表达，原图中独立的节点与引脚仍需能分别重建。自动生成的标准引脚可按节点类型和反射签名推导。
 3. **回写已有蓝图。** 按稳定的图和节点身份匹配原对象，优先就地更新。相同类型、相同属性名的多个读取节点也各自匹配。保留原节点坐标、图注释和视图状态，新增节点自动排布。新建蓝图可从 TS 恢复有效图结构并生成一套布局。
-4. **差异与冲突。** 将脚本定义和资产定义与同一同步基线比较。仅在蓝图里拖动 `CallMin`、同时在 TS 修改其输入值时，可以合并。两边都把同一个输入接到不同来源时，报告具体图、节点和引脚。定义一致时跳过重写和重复编译。无法准确表达的节点保留显式数据或给出诊断。
+4. **差异与冲突。** 将脚本定义和资产定义与同一同步基线比较。仅在蓝图里拖动 `CallMin`、同时在 TS 修改其输入值时，可以合并。两边都把同一个输入接到不同来源时，报告具体图、节点和引脚。定义一致时跳过重写和重复编译。无法准确表达的节点停止写回并给出诊断。
 
 ## 6. 按现有计划继续验证
 

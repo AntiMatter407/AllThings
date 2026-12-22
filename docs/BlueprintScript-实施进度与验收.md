@@ -2,6 +2,21 @@
 
 ## 当前进度
 
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| P0 | 插件骨架 | ✅ 完成 |
+| P1 | Puerts 兼容性验证 | ✅ 完成 |
+| P2 | 编辑与固定路径绑定 | ✅ 完成 |
+| P3 | 单文件 TS 编译 | ✅ 完成 |
+| P4 | Actor 双向转换 | 🟡 部分完成 |
+| P5 | 脚本运行与函数绑定 | 🟡 原型验证 |
+| P6 | 可视化函数 | 🟡 部分完成 |
+| P7 | 编辑器完善 | 🟡 部分完成 |
+| P8 | 专用蓝图适配 | 📝 动画蓝图方案已定 |
+| P9 | 发布验证 | ⬜ 待实施 |
+
+当前优先推进 P8 动画蓝图与 TS 双向转换。P4 Actor 遗留按各项验收记录保留。
+
 ### P0 插件骨架 · ✅ 完成
 
 - [x] Runtime 和 Editor 双模块通过 Editor 与 Game 构建。
@@ -28,6 +43,8 @@
 <a id="p4-actor-双向转换"></a>
 
 ### P4 Actor 双向转换 · 🟡 部分完成
+
+- [x] 普通 Actor、独立 ActorComponent／SceneComponent、直接以 UObject 为根的普通蓝图通过类型筛选。独立组件和 UObject 的属性、函数及默认值已通过回写、重建和原生执行验收。
 
 - [x] **01 类定义 Class** · 已实现｜历史双向通过：按固定路径生成类名，解析 C++ 父类、相对导入的父蓝图和原生接口，基础父子样例支持单侧重建。
 - [x] **01 类定义 · 创建基线** · 双向验收通过：对照[原生创建链路](BlueprintScript-插件实施方案.md#原生资产生成流程分析)，验证空 Actor 到首个手建函数（无返回值、带参数返回值）的创建、编译、保存和重载；修复 void 函数误建空 Result 节点。
@@ -69,30 +86,38 @@
 
 - [x] **05 函数与接口 · 基础签名** · 已验收基础参数、单返回值、分类、函数增删改名、引用保护和 GraphGuid 持久化。UE 追加参数后导出至 TS，再在独立蓝图中重建并核对反射签名。
 - [x] **05 函数与接口** · 已实现｜结构双向通过：原生接口独立函数图恢复、捕获和重放，最小 ProbeInteract 调用通过。
-- [ ] **05 函数与接口** · 部分实现｜待双向验收。以[函数图方案](BlueprintScript-蓝图函数图双向转换方案.md)为准，先确定签名和声明归属，再构建图体。分别验证普通函数、父级覆写和接口实现。存在冲突的 GraphData 与方法体时拒绝覆盖。
-- [ ] **05 函数与接口** · 未实现｜未测：通用输出与引用参数、参数默认值、局部变量、Pure、Const、访问权限和函数描述的完整映射。
+- [x] **05 函数与接口 · 可读方法体基线** · UE 5.9 专项通过：用普通函数 `ClampSteps`、父级覆写和原生接口 `ProbeInteract` 验证声明归属、反射签名及原生执行。接口更新当前实例的属性并返回写入节点的输出。
+- [x] **05 函数与接口 · 父子样例迁移** · 普通函数与接口实现导出为可读方法或方法内的节点连接，旧 `GraphData` 可读入。隔离工程从新 TS 冷重建后通过 `ShowcaseBehavior`。
+- [ ] **05 函数与接口 · 签名扩展** · 已接入基础类型的多输出、引用参数、参数默认值、局部变量及 Pure、Const、访问级别和描述。具名多输出拟由 TS 返回类型声明，待与通用复合类型、已有复杂签名变更及参数引用一并验收。
 - [x] **05 函数与接口 · 现有资产运行验收** · ShowcaseBehavior 通过。父接口返回 8、5，子接口返回 12，父子 BeginPlay 后分别返回 0、1，距离返回 800，Mesh 可隐藏。
 - [x] **05 函数与接口 · 重建资产运行验收** · 从空内容目录导入父子脚本，独立进程重载后 ShowcaseBehavior 通过。覆盖子接口调用父实现、禁用移动返回 0 和 Mesh 恢复显示。
 
 - [x] **06 事件 Events** · 已实现｜结构双向通过：GraphData 捕获与恢复 BeginPlay、自定义事件、输入引脚和调用关系，最小传参执行通过。
-- [ ] **06 事件** · 部分实现｜待双向验收：继承事件、父调用和多入口共享执行段的可读方法表达。接口通过后核对父子 BeginPlay 计数 0/1，再回写样例并验证双向 NO CHANGE。
-- [ ] **06 事件** · 未实现｜未测：组件绑定、输入、接口事件及 RPC、Reliable 的专用声明与完整重建。
+- [x] **06 事件 · 父子样例显式图基线** · 显式表重建继承事件、自定义事件和父调用，父子 BeginPlay 计数分别为 0、1。
+- [x] **06 事件 · 可读方法体** · 带标量输入的独立自定义事件与函数共用点号调用及控制流。UE 验证由 Sequence 调用事件，回导保持资产干净。
+- [ ] **06.1 页面与入口** · 多页、空页、跨页调用和父事件覆写已通过专项测试。接口事件已通过 TS 往返，待 UE 侧验证。
+- [x] **06.2 共享拓扑** · UE 已验证共享条件、执行汇合及交替触发次数。待补同形独立节点及跨页作用域隔离专项。
+- [x] **06.3 冷重建与迁移** · 父子样例已迁移并通过冷重建。待验收旧表迁移、特殊绑定、禁用节点与无源码资产导出。
+- [x] **06.4 编辑与回归** · 验证单入口修改、删除与迁移、页面改名、共享节点冲突和回滚，三轮无差异往返已通过。
+- [ ] **06 事件 · 事件类型覆盖** · 已接入组件绑定、项目 Action、键盘输入、接口事件，以及自定义事件的 RPC 和 Reliable 标志。仍须验证多端网络分派、Enhanced Input 与绑定生命周期。
 
 - [x] **07 图逻辑 Graphs** · 已实现｜结构双向通过：GraphData 基础节点、引脚默认值、执行线和数据线，加法图重建后执行返回 14。
 - [x] **07 图逻辑** · 已实现｜基础往返通过：布局修改保留节点和引脚身份，重复导入不标脏，缺失引脚拒绝写入。
-- [ ] **07 图逻辑** · 方案已定｜未实现双向转换：按[函数图方案](BlueprintScript-蓝图函数图双向转换方案.md)将手建 ClampSteps 导出为可读 TS，再由 TS 重建共享加法、比较、Branch 和两个出口，验证返回 5、10、10。
-- [ ] **07 图逻辑** · 部分实现｜待双向验收：把已有变量读写、函数及父级调用节点映射为方法体，验证多输出、类型提升、整数除法与布尔求值。
-- [ ] **07 图逻辑** · 未实现｜未测：Sequence、Switch、Select、循环宏、潜伏与特殊 K2 节点、动态及拆分引脚的可逆语法。
-- [ ] **07 图逻辑** · 部分实现｜待双向验收：剥离布局，自动补全新图，局部接线保留注释和断点。验证身份歧义、双端冲突、无差异不编译不写盘及三轮冷重建。
+- [x] **07 图逻辑 · ClampSteps 最小往返** · UE 5.9 专项通过：[函数图方案](BlueprintScript-蓝图函数图双向转换方案.md)中的手建函数已导出为可读 TS，并在独立蓝图重建同一个共享加法、严格大于比较、Branch 和两个出口，验证返回 5、10、10。无差异回导保留原节点并保持包干净。
+- [x] **07 图逻辑 · 点号调用与基础流程** · 已验证组件目标、尾部默认参数省略、显式返回、带类型的接口调用、父级调用，以及带空槽的 Sequence、整数 Switch、布尔 Select 和 For Loop 的上界与 Completed。
+- [ ] **07 图逻辑 · 控制流与引脚扩展** · 已接入字符串／名称／枚举 Switch、标量 Select、标准循环声明、宏引用和拆分引脚。继续验证其它索引类型、Break、混合数值类型、布尔求值、潜伏调用及特殊 K2 节点。
+- [ ] **07 图逻辑 · 增量编辑** · 新导出省略布局，原生图无变化时保留方法文本和节点。复杂编辑中的节点身份、断点、回滚及缺失依赖仍需逐项核对。
 
 - [x] **08 扩展 Extensions** · 已实现｜结构双向通过：仅含入口的 Construction Script 捕获和恢复。
-- [ ] **08 扩展** · 部分实现｜待双向验收：验证带业务节点的构造脚本执行，补齐宏图、折叠子图及其引用恢复。
-- [ ] **08 扩展** · 未实现｜未测：事件分发器、委托签名及绑定、时间轴的曲线、关键帧和事件轨道。
+- [x] **08 扩展 · 隔离工程基线** · 带业务节点的构造图、本地宏调用、折叠图、分发器调用及时间轴节点可以从 TS 重建，并通过独立进程导出、回导 `NO CHANGE`。
+- [ ] **08 扩展 · 构造、宏及折叠图** · 已接入 `@BS.Construction`、`@BS.Macro`、本地／外部宏引用及折叠节点的子图描述。构造脚本和本地宏已有冷重建记录，嵌套修改的节点身份仍待验收。
+- [ ] **08 扩展 · 分发器与时间轴** · 已接入分发器签名、调用和绑定节点，以及时间轴播放选项、内置／外部曲线、插值和事件轨道。已有被引用签名的变更、委托回调及运行生命周期仍须验收。
 - [ ] **08 扩展** · 部分实现｜待集成验收：补齐资产依赖、未知持久化字段的覆盖保护及已脏包后续变更检测。
 
 ### P5 脚本运行与函数绑定 · 🟡 原型验证
 
 - [x] 验证已有 UFunction 可分发到探针脚本。
+- [x] PIE 自动绑定预放置和动态生成的蓝图 Actor，同时支持多个脚本类并在退出后恢复覆写。
 - [ ] 验证 Field、Method 实例隔离和父子脚本继承，保留初始化表达式及 UE 引用。验证 this.Camera 指向真实组件，super 调用父实现一次。脚本自有成员不提供 UE 或 C++ 访问入口。
 - [ ] 复用 P4 成员签名生成运行时绑定表，排除脚本私有成员与已有原生图实现，验证每个入口只分发一次。
 - [ ] 在 P4 函数验收后用 AddHealth、GetHealth 验证蓝图、C++、TS 调用、两实例隔离、重复 PIE 和打包运行。
@@ -120,13 +145,17 @@
 - [ ] 低优先级。建立项目依赖索引，预览跨资产重构范围并验证引用更新。检测 C++ 反射变化，核对 CoreRedirects、换型和权限失效诊断。
 - [ ] 验证复杂编辑的撤销恢复，人工核对脚本名称星号和工具栏交互。
 
-### P8 专用蓝图适配 · ⬜ 待实施
+### P8 专用蓝图适配 · 📝 动画蓝图方案已定
 
 - [ ] 按 5.5 核对专用资产及插件扩展拥有的持久化子对象，验收单项改动、外部引用隔离和未知字段保护。
 - [ ] 验证行为树往返转换和运行。
 - [ ] 验证 StateTree 往返转换和运行。
 - [ ] 验证 Widget 蓝图往返转换和运行。
-- [ ] 验证动画蓝图往返转换和运行。
+- [x] 更新[动画蓝图双向转换方案](BlueprintScript-动画蓝图双向转换方案.md)，明确递归图的所属关系、命名方法与节点映射、变量复用、编辑器数据及线程边界。
+- [ ] **当前优先** 接入动画资产适配器与原生编译，验证主图通过命名方法引用状态机，以及状态内嵌套状态机和过渡规则图的冷重建、行为采样及失败保护。验证布局改动不影响 TS，回导保留既有节点身份和布局。
+- [ ] 在递归图模型验证后，验收动画接口层签名与实现图、Linked Anim Graph、同一层的多个调用点及独立输入、BlendStack_Standalone 的节点子图、同图变量绑定与缓存姿势复用。反向导出核对命名方法、图所属关系、节点数量及引脚连接。
+- [ ] 验证 Property Access、同步组和父子动画资产覆写，检查回写后连续导入无差异。
+- [ ] 验收并行动画与实例生命周期，再评估开放动画脚本页和游戏线程 TS 入口。
 
 ### P9 发布验证 · ⬜ 待实施
 
@@ -136,6 +165,126 @@
 - [ ] 独立打包最终版本并验证脱离开发目录运行。
 
 ## 进度日志
+
+### P8 命名图定义与递归引用
+
+方案采用命名 TS 方法分拆状态机、状态图、过渡规则、层实现和节点子图。主图以方法调用接线，局部变量保留当前图的节点输出身份。已补充层节点独立输入、接口签名、节点子图和缓存姿势的往返验收。适配器和 UE 专项测试待实施。[技术方案](BlueprintScript-动画蓝图双向转换方案.md)
+
+### P8 动画图结构及编辑器数据
+
+沿用 Actor 蓝图函数的可读 TS 往返原则。图连接、共享关系和状态机语义纳入冷重建验收。布局改动须保持 TS 一致，回导须保留既有节点的编辑器数据。适配器与专项测试待实施。[技术方案](BlueprintScript-动画蓝图双向转换方案.md)
+
+### P8 动画蓝图立项
+
+下一阶段优先推进动画蓝图与 TS 双向转换。对照 UE 5.9 的动画资产、工厂和运行实例，已完成技术方案与首轮验收定义，适配器与运行测试尚未实施。[技术方案](BlueprintScript-动画蓝图双向转换方案.md)
+
+### 2026-12-22 · P5 复用 Puerts 运行环境
+
+自动绑定的 TS 类共享 QuickJS 环境，加载、缓存和覆写的安装与卸载使用 Puerts 接口。UE 5.9 隔离构建通过，P1.PIE、P5.Dispatch、P5.Network、P5.Placed、ShowcaseBehavior 通过。Dispatch 两次加载与卸载第二个类，首个类的实例计数连续。主工程编辑器运行中，未替换其 DLL。[测试日志](../Saved/PuertsFinalUE.log)
+
+### 2026-12-22 · P5 自动绑定
+
+插件使用世界子系统在 Actor BeginPlay 前安装 Puerts mixin。项目测试类已移除编译和显式绑定。P5.Placed 验证预放置实例与退出清理，P5.Network 同局绑定两个蓝图，客户端脚本请求 50，双端 Score 101，ScriptValue 102。P1.PIE、P5.Dispatch、ShowcaseBehavior 回归通过。首次编译同步执行，未验证打包及流式关卡。[UE 日志](../Saved/PlacedUE.log)
+
+### 2026-12-22 · P5 脚本实例与父子成员
+
+普通 TS 类、脚本字段初始化和覆写、父脚本方法 super、反射入口分流及双实例隔离通过 Node 和 UE 专项。DispatchBase 与 DispatchProbe 通过相对默认导入加载父模块，父计数 20 被子类覆盖为 0。BS.overrides 保留在蓝图事件图。尚待原始蓝图 super、组件实引用、自动绑定和打包验证。[UE 记录](../Saved/Dispatch.log)
+
+
+
+### 2026-12-22 · P5 脚本覆写优先
+
+更新上一版蓝图优先规则。原生 override 与成员装饰器组合，每个入口只保留一种实现。事件图通过 BS.overrides 继承，脚本方法通过 @BS.Method() override 继承。P5.Dispatch 对真实 Showcase 的 ReceiveTick、ReceiveBeginPlay、ReadRemaining、ProbeInteract 验证脚本优先、单次执行和实例隔离。解除绑定后 ShowcaseBehavior 通过。跨模块继承与原图 super 仍未覆盖。
+
+
+
+### 2026-12-22 · P5 原生 override 和本地分发
+
+移除覆写装饰器，使用 TS override。BlueprintScript.P5.Dispatch 在真实 Showcase 父蓝图上验证 ReceiveTick 进入脚本、ReceiveBeginPlay 保留图实现、脚本方法无反射入口以及两实例计数隔离。仅验证单模块显式绑定。父子脚本模块加载、自动绑定和打包仍待验证。
+
+2026-12-22 P5 网络测试通过。UE 5.9 同进程双端 PIE 的 `BlueprintScript.P5.Network` 显式绑定 BP_ScriptNetworkProbe。客户端脚本调用 ServerSubmit(7)，服务端脚本覆写将原生结果 14 改为 15。Score 双端 15，ClientConfirm 15，组播双端 15，客户端 RepNotify 一次，ScoreChanged 写入双端独立本地值 16。RPC 仍由 UE 原生执行。未覆盖跨进程、自动绑定和打包。
+
+
+### 2026-12-22 · C++ 蓝图类开关
+
+编辑器和 PIE 通过共用类型筛选读取最近的原生类 BlueprintScript 元数据。ClassPolicy 验证引擎默认值、继承禁用、子类重新启用、脚本路径筛选和专用资产拒绝。打包后策略持久化待接入。[UE 日志](../Saved/ClassPolicyUE.log)
+
+### 2026-12-22 · 独立组件与 UObject 脚本运行
+
+UE 5.9 的 P4.NonActorClasses 分别编译并显式绑定 UObject、ActorComponent 和 SceneComponent 的 TS 覆写。原始蓝图返回 17，同一对象连续返回 18 和 19，第二个对象返回 18，解绑后恢复 17。P5.Dispatch、Network 和 Placed 一并通过。非 Actor 自动发现、组件注册及 BeginPlay 回调尚待验证。[UE 日志](../Saved/NonActorRuntimeUE.log)
+
+### 2026-12-22 · P4 蓝图类型范围
+
+编辑器和运行时共用类型筛选。仅开放普通 Actor、ActorComponent 派生蓝图及以 UObject 为直接原生基类的普通蓝图。P4.NonActorClasses 验证 UObject、ActorComponent 和 SceneComponent 默认值回写、可读 TS、独立资产重建及函数执行。拒绝函数库、动画实例和 DataAsset。P5.Network、P5.Placed 回归通过。组件和 UObject 的 TS 自动绑定尚未验收。[UE 日志](../Saved/BlueprintClassFinalUE.log)
+
+### 2026-12-22 · P4 Actor 往返与旧格式迁移
+
+统一可读 TS 导出，删除旧 GraphData 文本生成分支。旧数据仍可读入，结构匹配的 BS.nodes 事件页可原地迁移，use blueprint 和 Self 转成可读写法。不能无损表达的图报告错误。UE 验证子蓝图组件旋转和继承默认值从原生修改回写 TS，回导保持包干净并保留父级默认值。多页共享图、子蓝图 super 和已有 Showcase 通过复测。Node 35/35，P4 组和 Showcase 共 13 项首轮通过，Variables 的分组排版断言调整后单项通过。父子 Showcase 从 TS 冷重建并通过运行测试。特殊节点、引脚和扩展行为仍按 P4 未完成清单核对。[专项日志](../Saved/ActorUnifiedFinalUE.log)
+
+### 2026-12-22 · P4 Actor 反向编辑
+
+修复事件页和函数体反向导出时误把字符串中的注释分隔符当成注释的问题，保留对真实注释的保护。UE 5.9 隔离工程中直接改动多个事件入口共享节点的引脚值，验证导回可读 TS、保留空事件页、再次导入时资产未标脏，以及两个事件执行同一修改。验证子蓝图 super 调用导回并再次导入。默认导出无 GraphData 和 BS.nodes，现有旧格式导入回归通过。Node 35/35，P4.ReadableFunctions 和 ShowcaseBehavior 通过。其余特殊节点、引脚和继承组合仍待逐项验收。[UE 测试日志](../Saved/ActorRoundTripFinal.log)
+
+### 2026-12-21 · P4 05–08 事件页和原生 TS 控制流
+
+事件名由对象属性声明，图级 const 复用数据和执行路径。组件支持类型字段与 BS.component，Sequence 保留箭头函数及空出口。用户脚本不再生成节点表。缺少无损表达时阻止导出。先建立父类和成员再解析原生图，父子脚本从空内容目录重建并通过 ShowcaseBehavior。UE 5.9 Win64 Development Editor 在隔离工程构建通过。ReadableFunctions 验证三页、空页、一个共享布尔输出、一个汇合执行输入，交替触发 First、Second、First 后计数由 5 到 8。[专项日志](../Saved/RoundTrip/84d88983692e4871bff8e4760a0553fc/Showcase/Saved/SharedExecution.log)
+
+两份 Showcase 与 BP_Pages 连续三轮独立进程导出、回导均返回 NO CHANGE，哈希与写入时间一致。[第三轮导出](../Saved/RoundTrip/84d88983692e4871bff8e4760a0553fc/Showcase/Saved/Export3.log) · [第三轮导入](../Saved/RoundTrip/84d88983692e4871bff8e4760a0553fc/Showcase/Saved/Import3.log)
+
+
+### 2026-12-21 · P4 06 事件图作为一级元素
+
+按事件图和函数图同级的要求调整设计。每页一个局部作用域，事件入口作为子项，局部变量和箭头函数分别表示共享数据与共享执行。取代上一稿按入口标页名和类级 Shared 的写法。06.1–06.4 仍待实现和 UE 验收。[事件图方案](BlueprintScript-蓝图函数图双向转换方案.md#事件图与事件方法)
+
+### 2026-12-21 · P4 06 多事件图与共享节点重新规划
+
+对照 UE 5.9 的 UbergraphPages、Kismet 编译合并、K2 连接约束和自定义事件覆写，补充多页、多入口、共享执行和共享数据的脚本示例与验收顺序。脚本层支持同页多入口与共享执行和数据；父子样例包含两张事件图，每页可定义多个事件处理。多页冷建、父子行为专项和导出回写已验证。旧资产原路径已由新版脚本重新生成，未显式覆盖的插件能力仍待验收。[事件图与事件方法](BlueprintScript-蓝图函数图双向转换方案.md#事件图与事件方法)
+
+### 2026-12-21 · P4 普通函数使用装饰器确定图归属
+
+`@BS.Function()` 声明普通函数图，可读方法体直接转换为原生节点。导出普通函数时省略 `"use blueprint"`。脚本自有方法按方案使用 `@BS.Method()`，保留在 JS。TypeScript 27/27 通过，覆盖简单返回值、组件调用、纯 TS 方法及旧指令读入。UE 5.9 隔离工程构建、父子样例冷重建、ShowcaseBehavior、Functions 和 ReadableFunctions 通过。Functions 验证蓝图追加输入后导出保留手写方法体。 [方案](BlueprintScript-蓝图函数图双向转换方案.md) · [UE 函数专项报告](../Saved/RoundTrip/29ff24abf4014a879d376ec6c697e591/Showcase/Saved/Automation/FunctionDecoratorVerified/index.json)
+
+### 2026-12-21 · P4 方法体统一使用 TypeScript this
+
+样例和新导出的可读图方法使用小写 `this`。导出时用方法体首行的 `"use blueprint"` 保留原生图归属。TypeScript 测试 27/27，覆盖旧 `Self` 读入和普通 TS 成员访问。 [函数图方案](BlueprintScript-蓝图函数图双向转换方案.md) · [样例](../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts)
+
+隔离工程 UE 5.9 Win64 Development Editor 构建成功。父子样例从空内容目录重建，独立进程的 ReadableFunctions 与 ShowcaseBehavior 均通过。后续独立导出与回导均为 `NO CHANGE`，两份脚本及蓝图的哈希与修改时间相同。 [UE 专项报告](../Saved/RoundTrip/ThisSyntax_2f9f57868b0e427ab7ee963c1d33fdfc/Saved/Automation/ThisSyntax/index.json) · [回导日志](../Saved/RoundTrip/ThisSyntax_2f9f57868b0e427ab7ee963c1d33fdfc/Saved/Logs/ThisSyntax-Import.log)
+
+移除 `SetMeshHidden` 的 `"use blueprint"` 在 UE 导出中复现了冲突。导出现在先比对未标记的 `this` 方法与原生图。逻辑一致时补回标记并保留源码，逻辑有差异时继续报告冲突。隔离工程验证导出补回标记，回导父子资产均为 `NO CHANGE`。TypeScript 27/27 通过。 [复现日志](../Saved/RoundTrip/ThisSyntax_2f9f57868b0e427ab7ee963c1d33fdfc/Saved/Logs/MissingDirective-Before.log) · [修复后回导](../Saved/RoundTrip/ThisSyntax_2f9f57868b0e427ab7ee963c1d33fdfc/Saved/Logs/MissingDirective-Import.log)
+
+### 2026-12-21 · P4 05—08 TypeScript 调用语法与示例
+
+父子 Showcase 展示本实例、组件、函数库、带类型的接口接收者和 `super` 调用，并加入 `if/else`、`switch`、`BS.select`、`BS.sequence`、`BS.forLoop` 和标量事件。父子资产从脚本冷重建后在独立进程通过 ShowcaseBehavior。 [父脚本](../Scripts/BlueprintScriptExamples/BP_ActorFeatureShowcase_Script.ts) · [子脚本](../Scripts/BlueprintScriptExamples/BP_ActorFeatureChild_Script.ts) · [冷重建运行日志](../Saved/RoundTrip/874a788b5daf4810b6ba513cd90d5fc1/Showcase/Saved/Logs/AllThings.log)
+
+UE 5.9 Win64 Development Editor 构建和 Node 测试 27/27 通过。隔离工程 P4 与 ShowcaseBehavior 14/14 通过，其中 ReadableFunctions 验证接口调用、事件、Switch、Select、Sequence 及 For Loop 的原生运行，TimelineTracks 覆盖曲线与事件轨道。 [UE 自动化报告](../Saved/RoundTrip/98c61336b982437a93c7a7caf3943e76/Showcase/Saved/Automation/ReadableP4/index.json)
+
+父蓝图首次使用更新后的转换器回导时保存了一次，随后三轮独立进程导出和回导的 12 项均为 `NO CHANGE`。两份蓝图和两份脚本的 SHA-256 与修改时间一致。 [第三轮回导日志](../Saved/RoundTrip/874a788b5daf4810b6ba513cd90d5fc1/Showcase/Saved/Logs/FinalStable-3-Import.log)
+
+主工程的父子蓝图已应用样例。新版 ShowcaseBehavior 验证三条 Switch 路径、Select 的两种值、Sequence 与循环的结果和 Completed、子图的父调用及传入子实例后的接口分派。ReadableFunctions 与 ShowcaseBehavior 均通过。 [主工程专项报告](../Saved/Automation/P4ReadableShowcaseFinal/index.json)
+
+### 2026-12-21 · P4 05、07 可读脚本语法方案
+
+方案采用点号成员解析、从方法签名声明输入输出，并给出 Sequence、Switch、Select 和标准循环的可读表示。`SetMeshHidden` 的方案保留组件接线、引擎默认参数和显式 Result。新增语法待实现和双向验证，随 P4 05–08 一起验收。 [函数图转换方案](BlueprintScript-蓝图函数图双向转换方案.md)
+
+### 2026-12-21 · P4 05—08 集成
+
+蓝图导出优先生成可读方法。复杂图在所属方法内使用 `BS.nodes` 描述有效节点、引脚、默认值和连线。新导出的 TS 省略坐标、尺寸、注释框和节点显示状态，旧 `@BS.GraphData` 用于兼容导入。无法完整表达的图会给出图、节点和引脚诊断。父子 Showcase 脚本已迁移，并保持现有蓝图行为。 [父子资产冷重建运行报告](../Saved/RoundTrip/P4ShowcaseCold_4a84ee265cae4eada5534f7f793417c7/Saved/Automation/Showcase/index.json)
+
+UE 5.9 Development Editor 构建成功，TypeScript 测试 24/24。扩展专项从空内容目录重建 Pure 函数、标量多输出、默认参数、局部变量、Server Reliable 事件、按键和组件事件、三出口 Sequence、整数 Switch、布尔索引 Select、宏实例、折叠图、分发器和时间轴，独立进程导出和回导均返回 `NO CHANGE`。 [扩展样例](../Saved/RoundTrip/P4Extensions_cea099ed629148ab99de91f87ec3fc58/Scripts/Checks/BP_Extensions_Script.ts) · [回导日志](../Saved/RoundTrip/P4Extensions_cea099ed629148ab99de91f87ec3fc58/Saved/Logs/reimport.log)
+
+冷重建后的父子 Showcase 又完成三轮独立进程导出和回导。两份 TS 和两份蓝图每轮均返回 `NO CHANGE`，SHA-256 和修改时间一致。 [第三轮回导](../Saved/RoundTrip/P4ShowcaseCold_0ffae21633e04e92ba684a81970c91b1/Saved/Logs/Stable-3-import.log)
+
+P4 与 `ShowcaseBehavior` 自动化 14/14，其中 3 项带警告。`TimelineTracks` 验证内置 Float 曲线和事件轨道的关键帧、插值、轨道顺序及曲线归属可往返。 [P4 自动化报告](../Saved/Automation/P4Latest/index.json)
+
+配套 P2 回归里，`InlineEditor` 的 Script 与 Viewport 同栈断言在主工程和隔离工程均失败。该项属于编辑器布局，保留为待修的回归记录。 [隔离复测报告](../Saved/RoundTrip/P4Extensions_662506fa46b24f1cacf6d44bc1f46fdf/Saved/Automation/InlineClean/index.json)
+
+### 2026-12-21 · P4 05、07 可读函数图基线
+
+UE 5.9 Win64 Development Editor 构建通过，TypeScript 23/23。P2、P4 和 `ShowcaseBehavior` 回归通过 18/18，其中 3 项带警告。`BlueprintScript.P4.ReadableFunctions` 将手建 `ClampSteps` 导出为可读方法，再重建两个整数运算节点、两个返回节点及共享加法输出。子蓝图显式调用 `super.ClampSteps`，输入 `(3,2)`、`(7,3)`、`(9,4)` 分别返回 5、10、10。`ProbeInteract` 通过原生接口分派，初值为 10 时连续传入 8、−3 返回 18、15。TypeScript 回归覆盖格式与注释保留、双端逻辑冲突、旧 `GraphData` 冲突和运行绑定排除。[UE 自动化报告](../Saved/Automation/ReadableFunctionsVerified/index.json)
+
+从已导出的 TS 及空内容目录重建父子资产。随后分别启动 UE 命令行进程导出、导入，共三轮。每轮两份 TS、两份蓝图均返回 `NO CHANGE`，SHA-256 与修改时间一致；隔离工程位于 `Saved/RoundTrip/ReadableFunctionsCold_9715a726f5174d17bf8c19564ba8c04b`。[第三轮导入日志](../Saved/RoundTrip/ReadableFunctionsCold_9715a726f5174d17bf8c19564ba8c04b/Saved/Logs/3-Import.log)
+
+该轮可读图以 `Self` 成员访问或同名 `return super.…` 识别，支持 int32 加法和严格大于、`if/else`、返回及受限的属性读写。
 
 ### 2026-12-19 · 多返回路径与共享数据输出
 
@@ -395,3 +544,6 @@ Automation RunTests AllThings.Startup+BlueprintScript.P0+BlueprintScript.P1.PIE+
 **离线专项**　独立副本中已验证预览不写盘、单文件导入将 Speed 从 120 改为 347、生成备份、重新启动后递归目录预览无差异。目录样例只含一个绑定目标。多资产中途失败的全批次回滚尚未实现。
 
 **2026-12-16 P3**　Windows、Node 25.9.0、TypeScript 5.9.3。插件 Tools/TypeScript 下 npm test 通过 3/3，覆盖 Actor 示例的 JS 实例与清单、父类覆盖零值、六类诊断与失败保护。另成功编译项目 BP_P1_Script.ts。运行测试使用 Node 模拟 UE 类，未接入 PIE。
+
+
+新版功能脚本替换与回归：BP_ActorFeatureShowcase 和 BP_ActorFeatureChild 已按原名及原路径从脚本重建并覆盖，旧资产保留在 Saved/RoundTrip/PageBuild/BeforeReplacement/Content。Node 编译器测试 31/31。两份蓝图的脚本导出和导入预览均为 NO CHANGE。带中断循环和可变长度整数 Select 暂不在本版可读样例内，根因为 UE 动态引脚重建约束。其余已支持的分支、switch、静态 Select、Sequence、循环和函数引用仍体现在样例中。

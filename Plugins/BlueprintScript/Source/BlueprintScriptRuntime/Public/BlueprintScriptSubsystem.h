@@ -12,11 +12,19 @@ class BLUEPRINTSCRIPTRUNTIME_API UBlueprintScriptSubsystem final : public UGameI
     GENERATED_BODY()
 
 public:
-    // P1 supports one existing Blueprint class per game instance.
+    // Editor resolver uses the same root and suffix as Blueprint import/export.
+    DECLARE_DELEGATE_RetVal_OneParam(FString, FResolveManifest, const FString&);
+    static FResolveManifest& EditorResolver();
+    void BindActorClass(UClass* Class);
+
     bool Bind(UClass* Class, const FString& EntryFile, const TArray<FName>& Methods);
+    // Pass the compiler's .bindings.json for a Blueprint generated class.
+    bool BindCompiled(UClass* Class, const FString& Manifest);
     virtual void Deinitialize() override;
 
 private:
-    TSharedPtr<FBlueprintScriptSession> Session;
+    TMap<TWeakObjectPtr<UClass>, TSharedPtr<FBlueprintScriptSession>> Sessions;
+    TSet<TWeakObjectPtr<UClass>> CheckedClasses;
+    bool InstallCompiled(UClass* Class, const FString& Manifest, bool bAutomatic);
 };
 

@@ -1,3 +1,4 @@
+#include "BlueprintScriptClass.h"
 #include "BlueprintCreation.h"
 #include "ScriptComponents.h"
 #include "ScriptBinding.h"
@@ -76,7 +77,7 @@ namespace BlueprintScript
             if (FPackageName::DoesPackageExist(Asset))
             {
                 BP = LoadObject<UBlueprint>(nullptr,*ObjectPath);
-                if (!BP || BP->GetPathName()!=ObjectPath || !IsActorScript(*BP))
+                if (!BP || BP->GetPathName()!=ObjectPath || !IsSupportedBlueprint(*BP))
                     return Fail(TEXT("Unsupported asset or redirector"));
             }
             else
@@ -87,7 +88,7 @@ namespace BlueprintScript
                 FScriptDocument Doc;
                 Doc.Path = Path;
                 TSharedPtr<FJsonObject> Schema;
-                if (!Doc.Reload(false) || !ReadBlueprintDeclaration(Doc.Text,Schema,Doc.Problem))
+                if (!Doc.Reload(false) || !ReadBlueprintDeclaration(Doc.Text,Schema,Doc.Problem,nullptr,true))
                     return Fail(Doc.Problem.ToString());
                 const FString Module = Schema->GetStringField(TEXT("module"));
                 UClass* Parent = nullptr;
@@ -101,13 +102,14 @@ namespace BlueprintScript
                     if (!ParentBP) return nullptr;
                     Parent = ParentBP->GeneratedClass;
                 }
-                if (!Parent || !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
+                if (!IsSupportedBlueprintClass(Parent) || !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
                     return Fail(TEXT("Unsupported or unresolved parent: ") + Schema->GetStringField(TEXT("parent")));
                 UPackage* Package = CreatePackage(*Asset);
                 BP = FKismetEditorUtilities::CreateBlueprint(Parent,Package,*Name,BPTYPE_Normal,
                     UBlueprint::StaticClass(),UBlueprintGeneratedClass::StaticClass());
                 if (!BP || !CreateMembers(*BP,*Schema,Doc.Problem) ||
                     !SyncActor(*BP,Doc,EActorTransfer::Load,true) ||
+                    !ReadBlueprintDeclaration(Doc.Text,Schema,Doc.Problem,BP) ||
                     !ApplyScriptGraphs(*BP,Schema->GetArrayField(TEXT("graphs")),Doc.Problem,true))
                     return Fail(TEXT("Cannot reconstruct interface, component or defaults. ") + Doc.Problem.ToString());
                 NewSources.Add(Asset,Doc.Text);

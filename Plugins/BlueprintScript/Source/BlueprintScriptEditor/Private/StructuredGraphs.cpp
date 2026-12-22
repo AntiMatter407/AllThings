@@ -1,24 +1,50 @@
 #include "StructuredGraphs.h"
 #include "ScriptComponents.h"
+#include "ScriptTimelines.h"
+#include "ScriptValues.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphPin.h"
+#include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
+#include "Engine/TimelineTemplate.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CallParentFunction.h"
+#include "K2Node_CallDelegate.h"
+#include "K2Node_AddDelegate.h"
+#include "K2Node_RemoveDelegate.h"
+#include "K2Node_ClearDelegate.h"
+#include "K2Node_ComponentBoundEvent.h"
+#include "K2Node_Composite.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_Event.h"
+#include "K2Node_ExecutionSequence.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
 #include "K2Node_IfThenElse.h"
+#include "K2Node_InputAction.h"
+#include "K2Node_InputKey.h"
+#include "K2Node_MacroInstance.h"
+#include "K2Node_PromotableOperator.h"
+#include "K2Node_Select.h"
+#include "K2Node_SwitchEnum.h"
+#include "K2Node_SwitchInteger.h"
+#include "K2Node_SwitchName.h"
+#include "K2Node_SwitchString.h"
+#include "K2Node_Tunnel.h"
+#include "K2Node_Timeline.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
 #include "Kismet2/CompilerResultsLog.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetDebugUtilities.h"
 #include "KismetCompilerMisc.h"
+#include "Internationalization/Regex.h"
 #include "UObject/MetaData.h"
 #include "UObject/UnrealType.h"
+#include "UObject/UObjectIterator.h"
 
 namespace BlueprintScript
 {
@@ -26,10 +52,17 @@ namespace BlueprintScript
     {
         using FNodes = TMap<FString, UEdGraphNode*>;
         using FEvents = TMap<FName, const FJsonObject*>;
+        using FMacroNodes = TMap<UEdGraph*,TArray<TObjectPtr<UEdGraphNode>>>;
         using FObject = TSharedPtr<FJsonObject>;
         using FValues = TArray<TSharedPtr<FJsonValue>>;
         using K2 = UEdGraphSchema_K2;
         constexpr auto KeyMetadata = TEXT("BlueprintScript.GraphNodeKey");
+        constexpr auto StandardMacros = TEXT("/Engine/EditorBlueprintResources/StandardMacros.StandardMacros:");
+
+        bool IsStandardArrayLoop(const FString& Path)
+        {
+            return Path == FString(StandardMacros) + TEXT("ForEachLoop") || Path == FString(StandardMacros) + TEXT("ForEachLoopWithBreak");
+        }
 
         const FJsonObject* ObjectField(const FJsonObject& Data, const TCHAR* Key)
         {
@@ -43,6 +76,7 @@ namespace BlueprintScript
             Data.TryGetStringField(Key, Result);
             return Result;
         }
+
 
         bool HasOnlyFields(const FJsonObject& Data, std::initializer_list<const TCHAR*> Fields)
         {
@@ -81,11 +115,29 @@ namespace BlueprintScript
                 {UK2Node_FunctionResult::StaticClass(), TEXT("FunctionResult")},
                 {UK2Node_Event::StaticClass(), TEXT("Event")},
                 {UK2Node_CustomEvent::StaticClass(), TEXT("CustomEvent")},
+                {UK2Node_ComponentBoundEvent::StaticClass(), TEXT("ComponentEvent")},
+                {UK2Node_InputAction::StaticClass(), TEXT("InputAction")},
+                {UK2Node_InputKey::StaticClass(), TEXT("InputKey")},
                 {UK2Node_CallFunction::StaticClass(), TEXT("CallFunction")},
                 {UK2Node_CallParentFunction::StaticClass(), TEXT("CallParentFunction")},
+                {UK2Node_CallDelegate::StaticClass(), TEXT("CallDelegate")},
+                {UK2Node_AddDelegate::StaticClass(), TEXT("AddDelegate")},
+                {UK2Node_RemoveDelegate::StaticClass(), TEXT("RemoveDelegate")},
+                {UK2Node_ClearDelegate::StaticClass(), TEXT("ClearDelegate")},
                 {UK2Node_VariableGet::StaticClass(), TEXT("VariableGet")},
                 {UK2Node_VariableSet::StaticClass(), TEXT("VariableSet")},
                 {UK2Node_IfThenElse::StaticClass(), TEXT("IfThenElse")},
+                {UK2Node_ExecutionSequence::StaticClass(), TEXT("Sequence")},
+                {UK2Node_Select::StaticClass(), TEXT("Select")},
+                {UK2Node_SwitchEnum::StaticClass(), TEXT("SwitchEnum")},
+                {UK2Node_SwitchInteger::StaticClass(), TEXT("SwitchInteger")},
+                {UK2Node_SwitchName::StaticClass(), TEXT("SwitchName")},
+                {UK2Node_SwitchString::StaticClass(), TEXT("SwitchString")},
+                {UK2Node_Tunnel::StaticClass(), TEXT("Tunnel")},
+                {UK2Node_Composite::StaticClass(), TEXT("Composite")},
+                {UK2Node_MacroInstance::StaticClass(), TEXT("MacroInstance")},
+                {UK2Node_Timeline::StaticClass(), TEXT("Timeline")},
+                {UK2Node_PromotableOperator::StaticClass(), TEXT("PromotableOperator")},
             };
             return Types.FindRef(Node.GetClass());
         }
@@ -93,6 +145,7 @@ namespace BlueprintScript
         const FMemberReference* MemberReference(const UEdGraphNode& Node)
         {
             if (const auto* Call = Cast<UK2Node_CallFunction>(&Node)) return &Call->FunctionReference;
+            if (const auto* Delegate = Cast<UK2Node_BaseMCDelegate>(&Node)) return &Delegate->DelegateReference;
             if (const auto* Variable = Cast<UK2Node_Variable>(&Node)) return &Variable->VariableReference;
             if (const auto* Event = Cast<UK2Node_Event>(&Node))
                 if (!Event->IsA<UK2Node_CustomEvent>()) return &Event->EventReference;
@@ -124,11 +177,120 @@ namespace BlueprintScript
             return {};
         }
 
+        FString FunctionPinName(FEdGraphPinType Type)
+        {
+            return ScriptGraphPinName(Type);
+        }
+
         bool DescribeIdentity(const UEdGraphNode& Node, FJsonObject& Data)
         {
             const FString Type = NodeType(Node);
             if (Type.IsEmpty()) return false;
             Data.SetStringField(TEXT("type"), Type);
+            if (const auto* Sequence = Cast<UK2Node_ExecutionSequence>(&Node))
+            {
+                int32 Outputs = 0;
+                for (const auto* Pin : Sequence->Pins) if (Pin && Pin->Direction == EGPD_Output) ++Outputs;
+                if (Outputs != 2) Data.SetNumberField(TEXT("outputs"), Outputs);
+            }
+            if (const auto* Switch = Cast<UK2Node_Switch>(&Node))
+            {
+                auto Options = MakeShared<FJsonObject>();
+                Options->SetBoolField(TEXT("default"), Switch->bHasDefaultPin);
+                if (const auto* Enum = Cast<UK2Node_SwitchEnum>(Switch))
+                {
+                    if (!Enum->GetEnum()) return false;
+                    Options->SetStringField(TEXT("enum"), Enum->GetEnum()->GetPathName());
+                }
+                else
+                {
+                    FValues Cases;
+                    for (const auto* Pin : Switch->Pins)
+                        if (Pin && Pin->Direction == EGPD_Output && Pin != Switch->GetDefaultPin())
+                            Cases.Add(MakeShared<FJsonValueString>(Pin->PinName.ToString()));
+                    Options->SetArrayField(TEXT("cases"), MoveTemp(Cases));
+                    if (const auto* Integer = Cast<UK2Node_SwitchInteger>(Switch)) Options->SetNumberField(TEXT("start"), Integer->StartIndex);
+                    if (const auto* String = Cast<UK2Node_SwitchString>(Switch)) Options->SetBoolField(TEXT("caseSensitive"), String->bIsCaseSensitive);
+                }
+                Data.SetObjectField(TEXT("switch"), Options);
+            }
+            if (const auto* Select = Cast<UK2Node_Select>(&Node))
+            {
+                const auto* Index = Select->GetIndexPin();
+                const auto* Result = Select->GetReturnValuePin();
+                if (!Index || !Result) return false;
+                const FString IndexType = ScriptGraphPinName(Index->PinType);
+                const FString ResultType = ScriptGraphPinName(Result->PinType);
+                const auto* Enum = Select->GetEnum();
+                if ((!Enum && IndexType != TEXT("BS.int32") && IndexType != TEXT("boolean")) || IndexType.IsEmpty() || ResultType.IsEmpty()) return false;
+                TArray<UEdGraphPin*> Pins;
+                Select->GetOptionPins(Pins);
+                auto Options = MakeShared<FJsonObject>();
+                Options->SetStringField(TEXT("index"),IndexType);
+                Options->SetStringField(TEXT("result"),ResultType);
+                Options->SetNumberField(TEXT("options"),Pins.Num());
+                if (Enum) Options->SetStringField(TEXT("enum"),Enum->GetPathName());
+                Data.SetObjectField(TEXT("select"),Options);
+            }
+            if (Type == TEXT("Tunnel"))
+            {
+                const auto& Tunnel = *CastChecked<UK2Node_Tunnel>(&Node);
+                if (Tunnel.bCanHaveInputs == Tunnel.bCanHaveOutputs) return false;
+                if (const auto* Composite = Cast<UK2Node_Composite>(Node.GetGraph()->GetOuter()))
+                {
+                    if (Tunnel.bCanHaveOutputs ? Tunnel.OutputSourceNode != Composite || Tunnel.InputSinkNode :
+                        Tunnel.InputSinkNode != Composite || Tunnel.OutputSourceNode) return false;
+                }
+                else if (Tunnel.OutputSourceNode || Tunnel.InputSinkNode) return false;
+                Data.SetStringField(TEXT("direction"),Tunnel.bCanHaveOutputs ? TEXT("out") : TEXT("in"));
+                auto Pins = MakeShared<FJsonObject>();
+                for (const auto& Pin : Tunnel.UserDefinedPins)
+                {
+                    if (!Pin || Pin->DesiredPinDirection != (Tunnel.bCanHaveOutputs ? EGPD_Output : EGPD_Input) || !Pin->PinDefaultValue.IsEmpty()) return false;
+                    const FString PinType = Pin->PinType.PinCategory == K2::PC_Exec ? FString(TEXT("exec")) : SimplePinName(Pin->PinType);
+                    if (PinType.IsEmpty() || Pins->HasField(Pin->PinName.ToString())) return false;
+                    auto Spec = MakeShared<FJsonObject>();
+                    Spec->SetStringField(TEXT("type"),PinType);
+                    Spec->SetStringField(TEXT("direction"),Tunnel.bCanHaveOutputs ? TEXT("out") : TEXT("in"));
+                    Pins->SetObjectField(Pin->PinName.ToString(),Spec);
+                }
+                if (!Pins->Values.IsEmpty()) Data.SetObjectField(TEXT("pins"),Pins);
+            }
+            if (const auto* Composite = Cast<UK2Node_Composite>(&Node))
+            {
+                const auto* BP = FBlueprintEditorUtils::FindBlueprintForGraph(Node.GetGraph());
+                if (!BP || !Composite->BoundGraph || Composite->BoundGraph->GetOuter() != Composite) return false;
+                auto Subgraph = MakeShared<FJsonObject>();
+                Subgraph->SetStringField(TEXT("name"),Composite->BoundGraph->GetName());
+                if (!CaptureStructuredGraph(*BP,*Composite->BoundGraph,*Subgraph)) return false;
+                Data.SetObjectField(TEXT("subgraph"),Subgraph);
+            }
+            if (const auto* Macro = Cast<UK2Node_MacroInstance>(&Node))
+            {
+                const auto* Target = Macro->GetMacroGraph();
+                const auto* BP = Macro->GetSourceBlueprint();
+                if (!Target || !BP || !BP->MacroGraphs.Contains(Target)) return false;
+                const auto* Host = FBlueprintEditorUtils::FindBlueprintForGraph(Node.GetGraph());
+                const FString Path = Host == BP ? Target->GetName() : Target->GetPathName();
+                Data.SetStringField(TEXT("macro"),Path);
+                if (IsStandardArrayLoop(Path))
+                    for (const auto* Pin : Node.Pins)
+                        if (Pin && Pin->Direction == EGPD_Input && Pin->PinName == TEXT("Array") && Pin->PinType.PinCategory != K2::PC_Wildcard)
+                        {
+                            const FString ArrayType = ScriptGraphPinName(Pin->PinType);
+                            if (ArrayType.IsEmpty()) return false;
+                            Data.SetStringField(TEXT("arrayType"),ArrayType);
+                        }
+            }
+            if (const auto* TimelineNode = Cast<UK2Node_Timeline>(&Node))
+            {
+                const auto* BP = FBlueprintEditorUtils::FindBlueprintForGraph(Node.GetGraph());
+                const auto* Timeline = BP ? BP->FindTimelineTemplateByVariableName(TimelineNode->TimelineName) : nullptr;
+                const auto Source = Timeline ? DescribeTimeline(*Timeline) : nullptr;
+                if (!Source) return false;
+                Data.SetStringField(TEXT("member"),TimelineNode->TimelineName.ToString());
+                Data.SetObjectField(TEXT("timeline"),Source);
+            }
             if (const auto* Event = Cast<UK2Node_CustomEvent>(&Node))
             {
                 if (Event->CustomFunctionName.IsNone()) return false;
@@ -149,15 +311,64 @@ namespace BlueprintScript
                     Data.SetObjectField(TEXT("pins"), Pins);
                 }
             }
+            else if (const auto* ComponentEvent = Cast<UK2Node_ComponentBoundEvent>(&Node))
+            {
+                if (ComponentEvent->ComponentPropertyName.IsNone() || ComponentEvent->DelegatePropertyName.IsNone() || !ComponentEvent->DelegateOwnerClass) return false;
+                Data.SetStringField(TEXT("member"),ComponentEvent->DelegatePropertyName.ToString());
+                Data.SetStringField(TEXT("component"),ComponentEvent->ComponentPropertyName.ToString());
+                Data.SetStringField(TEXT("owner"),ClassName(ComponentEvent->DelegateOwnerClass->GetAuthoritativeClass()));
+            }
+            else if (const auto* Action = Cast<UK2Node_InputAction>(&Node))
+            {
+                if (Action->InputActionName.IsNone()) return false;
+                Data.SetStringField(TEXT("member"),Action->InputActionName.ToString());
+                auto Input = MakeShared<FJsonObject>();
+                Input->SetBoolField(TEXT("consume"),Action->bConsumeInput);
+                Input->SetBoolField(TEXT("paused"),Action->bExecuteWhenPaused);
+                Input->SetBoolField(TEXT("overrideParent"),Action->bOverrideParentBinding);
+                Data.SetObjectField(TEXT("input"),Input);
+            }
+            else if (const auto* Key = Cast<UK2Node_InputKey>(&Node))
+            {
+                if (!Key->InputKey.IsValid()) return false;
+                Data.SetStringField(TEXT("member"),Key->InputKey.GetFName().ToString());
+                auto Input = MakeShared<FJsonObject>();
+                Input->SetBoolField(TEXT("consume"),Key->bConsumeInput);
+                Input->SetBoolField(TEXT("paused"),Key->bExecuteWhenPaused);
+                Input->SetBoolField(TEXT("overrideParent"),Key->bOverrideParentBinding);
+                if (Key->bControl) Input->SetBoolField(TEXT("control"),true);
+                if (Key->bAlt) Input->SetBoolField(TEXT("alt"),true);
+                if (Key->bShift) Input->SetBoolField(TEXT("shift"),true);
+                if (Key->bCommand) Input->SetBoolField(TEXT("command"),true);
+                Data.SetObjectField(TEXT("input"),Input);
+            }
             else if (const FMemberReference* Reference = MemberReference(Node))
             {
-                if (Reference->IsLocalScope() || Reference->GetMemberName().IsNone()) return false;
+                if (Reference->GetMemberName().IsNone()) return false;
                 Data.SetStringField(TEXT("member"), Reference->GetMemberName().ToString());
-                if (!Reference->IsSelfContext())
+                if (Reference->IsLocalScope())
+                {
+                    if (!Node.IsA<UK2Node_Variable>() || Reference->GetMemberScopeName() != Node.GetGraph()->GetName()) return false;
+                    Data.SetBoolField(TEXT("local"),true);
+                }
+                else if (!Reference->IsSelfContext())
                 {
                     UClass* Owner = Reference->GetMemberParentClass();
                     if (!Owner) return false;
                     Data.SetStringField(TEXT("owner"), ClassName(Owner->GetAuthoritativeClass()));
+                }
+            }
+            if (const auto* Event = Cast<UK2Node_CustomEvent>(&Node))
+            {
+                constexpr uint32 NetworkFlags = FUNC_Net | FUNC_NetServer | FUNC_NetClient | FUNC_NetMulticast | FUNC_NetReliable;
+                if (Event->FunctionFlags & NetworkFlags)
+                {
+                    const uint32 Target = Event->FunctionFlags & (FUNC_NetServer | FUNC_NetClient | FUNC_NetMulticast);
+                    if (Target != FUNC_NetServer && Target != FUNC_NetClient && Target != FUNC_NetMulticast) return false;
+                    auto Network = MakeShared<FJsonObject>();
+                    Network->SetStringField(TEXT("target"),Target == FUNC_NetServer ? TEXT("server") : Target == FUNC_NetClient ? TEXT("client") : TEXT("multicast"));
+                    if (Event->FunctionFlags & FUNC_NetReliable) Network->SetBoolField(TEXT("reliable"),true);
+                    Data.SetObjectField(TEXT("network"),Network);
                 }
             }
             return true;
@@ -189,7 +400,7 @@ namespace BlueprintScript
         FNodes NodeKeys(const UEdGraph& Graph)
         {
             TArray<UEdGraphNode*> Ordered = Graph.Nodes;
-            Ordered.Remove(nullptr);
+            Ordered.RemoveAll([](const UEdGraphNode* Node) { return !Node || Node->IsA<UEdGraphNode_Comment>(); });
             Ordered.Sort([](const UEdGraphNode& A, const UEdGraphNode& B) { return A.GetName() < B.GetName(); });
             FNodes Result;
             for (UEdGraphNode* Node : Ordered)
@@ -213,26 +424,33 @@ namespace BlueprintScript
             if (Node.FunctionReference.GetMemberName() != Node.GetGraph()->GetFName()) return false;
             if (const auto* Entry = Cast<UK2Node_FunctionEntry>(&Node))
             {
-                if (!Entry->LocalVariables.IsEmpty() || !Entry->CustomGeneratedFunctionName.IsNone() || !Entry->bEnforceConstCorrectness)
+                if (!Entry->CustomGeneratedFunctionName.IsNone() || !Entry->bEnforceConstCorrectness)
                     return false;
+                for (const auto& Local : Entry->LocalVariables)
+                    if (SimplePinName(Local.VarType).IsEmpty() || Local.PropertyFlags != (CPF_Edit | CPF_BlueprintVisible) || !Local.MetaDataArray.IsEmpty() ||
+                        Local.Category.ToString() != K2::VR_DefaultCategory.ToString()) return false;
                 const auto& Metadata = Entry->MetaData;
                 const auto& Default = GetDefault<UK2Node_FunctionEntry>()->MetaData;
-                if (!Metadata.ToolTip.IsEmpty() || !Metadata.Keywords.IsEmpty() || !Metadata.CompactNodeTitle.IsEmpty() ||
+                if ((Node.FunctionReference.GetMemberParentClass() && !Metadata.ToolTip.IsEmpty()) || !Metadata.Keywords.IsEmpty() || !Metadata.CompactNodeTitle.IsEmpty() ||
                     Metadata.InstanceTitleColor != Default.InstanceTitleColor || !Metadata.DeprecationMessage.IsEmpty() ||
                     Metadata.bIsDeprecated || Metadata.bCallInEditor || Metadata.bThreadSafe || Metadata.bIsUnsafeDuringActorConstruction ||
                     !Metadata.GetMetaDataMap().IsEmpty()) return false;
                 const UClass* Owner = Entry->FunctionReference.GetMemberParentClass();
                 const UFunction* Signature = Owner ? Owner->FindFunctionByName(Node.GetGraph()->GetFName()) : nullptr;
-                const int32 Flags = Signature ? Signature->FunctionFlags & (FUNC_Const | FUNC_Static | FUNC_BlueprintPure) :
-                    (FUNC_BlueprintCallable | FUNC_BlueprintEvent | FUNC_Public);
-                if (Entry->GetExtraFlags() != Flags && !(Signature && Entry->GetExtraFlags() == 0)) return false;
+                constexpr uint32 Supported = FUNC_BlueprintCallable | FUNC_BlueprintEvent | FUNC_Public | FUNC_Private | FUNC_Protected | FUNC_Const | FUNC_BlueprintPure;
+                if (Signature)
+                {
+                    const uint32 Flags = Signature->FunctionFlags & (FUNC_Const | FUNC_Static | FUNC_BlueprintPure);
+                    if (Entry->GetExtraFlags() != Flags && Entry->GetExtraFlags() != 0) return false;
+                }
+                else if (Entry->GetExtraFlags() & ~Supported) return false;
             }
             for (const auto& Pin : Node.UserDefinedPins)
-                if (!Pin || SimplePinName(Pin->PinType).IsEmpty()) return false;
+                if (!Pin || FunctionPinName(Pin->PinType).IsEmpty()) return false;
             return true;
         }
 
-        bool AddCustomPins(UK2Node_CustomEvent& Node, const FJsonObject& Data)
+        bool AddCustomPins(UK2Node_EditablePinBase& Node, const FJsonObject& Data, EEdGraphPinDirection Direction = EGPD_Output, bool bExec = false)
         {
             const FJsonObject* Pins = ObjectField(Data, TEXT("pins"));
             if (!Pins) return !Data.HasField(TEXT("pins"));
@@ -241,9 +459,12 @@ namespace BlueprintScript
                 FEdGraphPinType Type;
                 const auto* Spec = Pair.Value->Type == EJson::Object ? Pair.Value->AsObject().Get() : nullptr;
                 if (!Spec || !HasOnlyFields(*Spec, {TEXT("direction"), TEXT("type")}) ||
-                    StringField(*Spec, TEXT("direction")) != TEXT("out") || !SimplePinType(StringField(*Spec, TEXT("type")), Type) ||
+                    StringField(*Spec, TEXT("direction")) != (Direction == EGPD_Output ? TEXT("out") : TEXT("in")) ||
                     Pair.Key.IsEmpty() || Pair.Key.Len() >= NAME_SIZE || Node.FindPin(*Pair.Key)) return false;
-                if (!Node.CreateUserDefinedPin(*Pair.Key, Type, EGPD_Output, false)) return false;
+                const FString Name = StringField(*Spec,TEXT("type"));
+                if (bExec && Name == TEXT("exec")) Type.PinCategory = K2::PC_Exec;
+                else if (!SimplePinType(Name,Type)) return false;
+                if (!Node.CreateUserDefinedPin(*Pair.Key, Type, Direction, false)) return false;
             }
             return true;
         }
@@ -277,7 +498,8 @@ namespace BlueprintScript
         }
 
         UEdGraphNode* BuildNode(const UBlueprint& BP, UEdGraph& Graph, const FJsonObject& Data,
-            const FEvents& Events, const UEdGraphNode* Existing = nullptr)
+            const FEvents& Events, const UEdGraphNode* Existing = nullptr, const FMacroNodes* Macros = nullptr,
+            TMap<UEdGraphNode*,FString>* NestedKeys = nullptr)
         {
             const FString Type = StringField(Data, TEXT("type"));
             const FString Member = StringField(Data, TEXT("member"));
@@ -301,6 +523,12 @@ namespace BlueprintScript
                 {
                     // UE omits the default result node when a function has no outputs.
                     auto* Result = NewObject<UK2Node_FunctionResult>(&Graph, NAME_None, RF_Transient);
+                    for (const UEdGraphNode* Candidate : Graph.Nodes)
+                        if (const auto* Entry = Cast<UK2Node_FunctionEntry>(Candidate))
+                        {
+                            Result->FunctionReference = Entry->FunctionReference;
+                            break;
+                        }
                     Result->AllocateDefaultPins();
                     return Result;
                 }
@@ -325,9 +553,180 @@ namespace BlueprintScript
                 if (Member.IsEmpty() || !OwnerName.IsEmpty()) return nullptr;
                 auto* Node = NewObject<UK2Node_CustomEvent>(&Graph, NAME_None, RF_Transient);
                 Node->CustomFunctionName = *Member;
+                if (Data.HasField(TEXT("network")))
+                {
+                    const auto* Network = ObjectField(Data,TEXT("network"));
+                    if (!Network || !HasOnlyFields(*Network,{TEXT("target"),TEXT("reliable")})) return nullptr;
+                    const FString Target = StringField(*Network,TEXT("target"));
+                    uint32 Flags = Target == TEXT("server") ? FUNC_NetServer : Target == TEXT("client") ? FUNC_NetClient :
+                        Target == TEXT("multicast") ? FUNC_NetMulticast : 0;
+                    if (!Flags) return nullptr;
+                    bool bReliable = false;
+                    if (Network->HasField(TEXT("reliable")) && !Network->TryGetBoolField(TEXT("reliable"),bReliable)) return nullptr;
+                    Node->FunctionFlags |= Flags | FUNC_Net | (bReliable ? FUNC_NetReliable : 0);
+                }
                 Node->CreateNewGuid();
                 Node->AllocateDefaultPins();
                 return AddCustomPins(*Node, Data) ? Node : nullptr;
+            }
+            if (Type == TEXT("ComponentEvent"))
+            {
+                const auto* Component = FindFProperty<FObjectProperty>(SelfClass(BP),*StringField(Data,TEXT("component")));
+                const auto* Delegate = FindFProperty<FMulticastDelegateProperty>(Owner,*Member);
+                if (OwnerName.IsEmpty() || !Component || !Delegate || !Component->PropertyClass->IsChildOf(Owner) ||
+                    !Delegate->HasAnyPropertyFlags(CPF_BlueprintAssignable)) return nullptr;
+                auto* Node = NewObject<UK2Node_ComponentBoundEvent>(&Graph,NAME_None,RF_Transient);
+                Node->InitializeComponentBoundEventParams(Component,Delegate);
+                Node->AllocateDefaultPins();
+                return Node;
+            }
+            if (Type == TEXT("InputAction"))
+            {
+                const auto* Input = ObjectField(Data,TEXT("input"));
+                bool bConsume, bPaused, bOverride;
+                if (Member.IsEmpty() || !OwnerName.IsEmpty() || !Input || !HasOnlyFields(*Input,{TEXT("consume"),TEXT("paused"),TEXT("overrideParent")}) ||
+                    !Input->TryGetBoolField(TEXT("consume"),bConsume) || !Input->TryGetBoolField(TEXT("paused"),bPaused) ||
+                    !Input->TryGetBoolField(TEXT("overrideParent"),bOverride)) return nullptr;
+                auto* Node = NewObject<UK2Node_InputAction>(&Graph,NAME_None,RF_Transient);
+                Node->InputActionName = *Member;
+                Node->bConsumeInput = bConsume;
+                Node->bExecuteWhenPaused = bPaused;
+                Node->bOverrideParentBinding = bOverride;
+                Node->AllocateDefaultPins();
+                return Node;
+            }
+            if (Type == TEXT("InputKey"))
+            {
+                const auto* Input = ObjectField(Data,TEXT("input"));
+                bool bConsume, bPaused, bOverride;
+                FKey Key(*Member);
+                if (!Key.IsValid() || !OwnerName.IsEmpty() || !Input || !HasOnlyFields(*Input,{TEXT("consume"),TEXT("paused"),TEXT("overrideParent"),
+                    TEXT("control"),TEXT("alt"),TEXT("shift"),TEXT("command")}) || !Input->TryGetBoolField(TEXT("consume"),bConsume) ||
+                    !Input->TryGetBoolField(TEXT("paused"),bPaused) || !Input->TryGetBoolField(TEXT("overrideParent"),bOverride)) return nullptr;
+                bool bControl = false, bAlt = false, bShift = false, bCommand = false;
+                if ((Input->HasField(TEXT("control")) && !Input->TryGetBoolField(TEXT("control"),bControl)) ||
+                    (Input->HasField(TEXT("alt")) && !Input->TryGetBoolField(TEXT("alt"),bAlt)) ||
+                    (Input->HasField(TEXT("shift")) && !Input->TryGetBoolField(TEXT("shift"),bShift)) ||
+                    (Input->HasField(TEXT("command")) && !Input->TryGetBoolField(TEXT("command"),bCommand))) return nullptr;
+                auto* Node = NewObject<UK2Node_InputKey>(&Graph,NAME_None,RF_Transient);
+                Node->InputKey = Key;
+                Node->bConsumeInput = bConsume;
+                Node->bExecuteWhenPaused = bPaused;
+                Node->bOverrideParentBinding = bOverride;
+                Node->bControl = bControl;
+                Node->bAlt = bAlt;
+                Node->bShift = bShift;
+                Node->bCommand = bCommand;
+                Node->AllocateDefaultPins();
+                return Node;
+            }
+            if (Type == TEXT("Tunnel"))
+            {
+                const FString Direction = StringField(Data,TEXT("direction"));
+                if (Direction != TEXT("in") && Direction != TEXT("out")) return nullptr;
+                auto* Node = NewObject<UK2Node_Tunnel>(&Graph,NAME_None,RF_Transient);
+                Node->bCanHaveInputs = Direction == TEXT("in");
+                Node->bCanHaveOutputs = Direction == TEXT("out");
+                Node->AllocateDefaultPins();
+                if (!AddCustomPins(*Node,Data,Node->bCanHaveOutputs ? EGPD_Output : EGPD_Input,true)) return nullptr;
+                if (auto* Composite = Cast<UK2Node_Composite>(Graph.GetOuter()))
+                {
+                    if (Node->bCanHaveInputs) Node->InputSinkNode = Composite;
+                    else Node->OutputSourceNode = Composite;
+                }
+                return Node;
+            }
+            if (Type == TEXT("Composite"))
+            {
+                const auto* Spec = ObjectField(Data,TEXT("subgraph"));
+                if (!Spec || !HasOnlyFields(*Spec,{TEXT("name"),TEXT("nodes"),TEXT("links")})) return nullptr;
+                const FString Name = StringField(*Spec,TEXT("name"));
+                if (Name.IsEmpty() || Name.Len() >= NAME_SIZE) return nullptr;
+                auto* Node = NewObject<UK2Node_Composite>(&Graph,NAME_None,RF_Transient);
+                const auto* Template = Cast<UK2Node_Composite>(Existing);
+                Node->BoundGraph = NewObject<UEdGraph>(Node,*Name,RF_Transactional);
+                Node->BoundGraph->Schema = Graph.Schema;
+                if (Template && Template->BoundGraph) Node->BoundGraph->GraphGuid = Template->BoundGraph->GraphGuid;
+                else Node->BoundGraph->GraphGuid = FGuid::NewGuid();
+                auto DataCopy = MakeShared<FJsonObject>(*Spec);
+                DataCopy->SetStringField(TEXT("kind"),TEXT("subgraph"));
+                TArray<FStructuredGraphEdit> Inner;
+                auto& Edit = Inner.AddDefaulted_GetRef();
+                Edit.Graph = Node->BoundGraph;
+                Edit.Data = DataCopy;
+                Edit.BaselineGraph = Template ? Template->BoundGraph.Get() : nullptr;
+                FText Problem;
+                if (!PrepareStructuredGraphs(BP,Inner,true,Problem)) return nullptr;
+                InstallStructuredGraph(Edit);
+                if (NestedKeys)
+                {
+                    NestedKeys->Append(Edit.NestedKeys);
+                    for (const auto& Pair : Edit.Prepared) NestedKeys->Add(Pair.Value,Pair.Key);
+                }
+                for (const auto& Pair : Edit.Prepared)
+                    if (auto* Tunnel = Cast<UK2Node_Tunnel>(Pair.Value); Tunnel && !Tunnel->IsA<UK2Node_Composite>() && !Tunnel->IsA<UK2Node_MacroInstance>())
+                    {
+                        if (Tunnel->bCanHaveOutputs) Node->InputSinkNode = Tunnel;
+                        else Node->OutputSourceNode = Tunnel;
+                    }
+                if (!Node->InputSinkNode || !Node->OutputSourceNode) return nullptr;
+                Node->AllocateDefaultPins();
+                return Node;
+            }
+            if (Type == TEXT("MacroInstance"))
+            {
+                const FString Path = StringField(Data,TEXT("macro"));
+                UEdGraph* Target = nullptr;
+                if (Path.StartsWith(TEXT("/")))
+                {
+                    FString Asset, Name;
+                    if (!Path.Split(TEXT(":"),&Asset,&Name)) return nullptr;
+                    const auto* Library = LoadObject<UBlueprint>(nullptr,*Asset);
+                    if (!Library || Library->BlueprintType != BPTYPE_MacroLibrary) return nullptr;
+                    for (UEdGraph* Candidate : Library->MacroGraphs)
+                        if (Candidate && Candidate->GetPathName() == Path) Target = Candidate;
+                }
+                else
+                    for (UEdGraph* Candidate : BP.MacroGraphs)
+                        if (Candidate && Candidate->GetName() == Path) Target = Candidate;
+                if (!Target || Target == &Graph) return nullptr;
+                auto* Node = NewObject<UK2Node_MacroInstance>(&Graph,NAME_None,RF_Transient);
+                Node->SetMacroGraph(Target);
+                if (const auto* NewNodes = Macros ? Macros->Find(Target) : nullptr)
+                {
+                    TGuardValue Guard(Target->Nodes,*NewNodes);
+                    Node->AllocateDefaultPins();
+                }
+                else Node->AllocateDefaultPins();
+                if (Data.HasField(TEXT("arrayType")))
+                {
+                    FEdGraphPinType Array;
+                    if (!IsStandardArrayLoop(Path) || !ScriptGraphPinType(StringField(Data,TEXT("arrayType")),Array) ||
+                        Array.ContainerType != EPinContainerType::Array) return nullptr;
+                    for (auto* Pin : Node->Pins)
+                        if (Pin && Pin->PinType.PinCategory == K2::PC_Wildcard)
+                        {
+                            Pin->PinType.PinCategory = Array.PinCategory;
+                            Pin->PinType.PinSubCategory = Array.PinSubCategory;
+                            Pin->PinType.PinSubCategoryObject = Array.PinSubCategoryObject;
+                            // UE reconstructs wildcard outputs without an input default on reload.
+                        }
+                    if (const auto* Macro = Cast<UK2Node_MacroInstance>(Existing)) Node->ResolvedWildcardType = Macro->ResolvedWildcardType;
+                    else Node->ResolvedWildcardType = Array;
+                }
+                return Node;
+            }
+            if (Type == TEXT("Timeline"))
+            {
+                const auto* Timeline = BP.FindTimelineTemplateByVariableName(*Member);
+                const auto Description = Timeline ? DescribeTimeline(*Timeline) : nullptr;
+                const auto* Source = ObjectField(Data,TEXT("timeline"));
+                if (!Source || !Description || !FJsonValue::CompareEqual(FJsonValueObject(Description),FJsonValueObject(MakeShared<FJsonObject>(*Source)))) return nullptr;
+                auto* Node = NewObject<UK2Node_Timeline>(&Graph,NAME_None,RF_Transient);
+                Node->TimelineName = *Member;
+                Node->TimelineGuid = Timeline->TimelineGuid;
+                Node->AllocateDefaultPins();
+                return Node;
             }
             if (Data.HasField(TEXT("pins"))) return nullptr;
             if (Type == TEXT("Event"))
@@ -339,6 +738,31 @@ namespace BlueprintScript
                 Node->EventReference.SetExternalMember(*Member, Owner);
                 Node->bOverrideFunction = true;
                 Node->AllocateDefaultPins();
+                return Node;
+            }
+            if (Type == TEXT("PromotableOperator"))
+            {
+                static const TSet<FString> Supported = {TEXT("Add_IntInt"),TEXT("Subtract_IntInt"),TEXT("Multiply_IntInt"),
+                    TEXT("Divide_IntInt"),TEXT("Greater_IntInt"),TEXT("GreaterEqual_IntInt"),TEXT("Less_IntInt"),TEXT("LessEqual_IntInt"),
+                    TEXT("EqualEqual_IntInt"),TEXT("NotEqual_IntInt")};
+                if (OwnerName != TEXT("UE.KismetMathLibrary") || !Supported.Contains(Member)) return nullptr;
+                UFunction* Function = Owner->FindFunctionByName(*Member);
+                if (!Function) return nullptr;
+                UK2Node_CallFunction* Node = NewObject<UK2Node_PromotableOperator>(&Graph, NAME_None, RF_Transient);
+                Node->SetFromFunction(Function);
+                Node->AllocateDefaultPins();
+                const auto* Schema = CastChecked<K2>(Graph.GetSchema());
+                for (UEdGraphPin* Pin : Node->Pins)
+                {
+                    const FProperty* Parameter = FindFProperty<FProperty>(Function, Pin->PinName);
+                    if (!Parameter || !Schema->ConvertPropertyToPinType(Parameter, Pin->PinType)) return nullptr;
+                }
+                if (const auto* Result = Function->GetReturnProperty(); Result && Result->IsA<FBoolProperty>())
+                {
+                    // UE adds a hidden, unused tolerance pin when the comparison is resolved.
+                    auto* Tolerance = Node->CreatePin(EGPD_Input, FEdGraphPinType(), TEXT("ErrorTolerance"));
+                    Tolerance->bHidden = true;
+                }
                 return Node;
             }
             if (Type == TEXT("CallFunction") || bParentCall)
@@ -363,17 +787,137 @@ namespace BlueprintScript
             }
             if (Type == TEXT("VariableGet") || Type == TEXT("VariableSet"))
             {
-                FProperty* Property = FindFProperty<FProperty>(Owner, *Member);
-                if (!Property) return nullptr;
                 UK2Node_Variable* Node = Type == TEXT("VariableGet") ? static_cast<UK2Node_Variable*>(NewObject<UK2Node_VariableGet>(&Graph, NAME_None, RF_Transient)) :
                     static_cast<UK2Node_Variable*>(NewObject<UK2Node_VariableSet>(&Graph, NAME_None, RF_Transient));
-                Node->VariableReference.SetFromField<FProperty>(Property, OwnerName.IsEmpty(), Owner);
+                if (Data.HasField(TEXT("local")))
+                {
+                    bool bLocal = false;
+                    if (!Data.TryGetBoolField(TEXT("local"),bLocal) || !bLocal || !OwnerName.IsEmpty()) return nullptr;
+                    const auto* Local = FBlueprintEditorUtils::FindLocalVariable(&BP,&Graph,*Member);
+                    if (!Local) return nullptr;
+                    Node->VariableReference.SetLocalMember(*Member,Graph.GetName(),Local->VarGuid);
+                }
+                else
+                {
+                    FProperty* Property = FindFProperty<FProperty>(Owner, *Member);
+                    if (!Property) return nullptr;
+                    Node->VariableReference.SetFromField<FProperty>(Property, OwnerName.IsEmpty(), Owner);
+                }
+                Node->AllocateDefaultPins();
+                return Node;
+            }
+            if (Type == TEXT("CallDelegate") || Type == TEXT("AddDelegate") || Type == TEXT("RemoveDelegate") || Type == TEXT("ClearDelegate"))
+            {
+                const auto* Delegate = FindFProperty<FMulticastDelegateProperty>(Owner,*Member);
+                if (!Delegate || !Delegate->HasAnyPropertyFlags(Type == TEXT("CallDelegate") ? CPF_BlueprintCallable : CPF_BlueprintAssignable)) return nullptr;
+                UClass* NodeClass = Type == TEXT("CallDelegate") ? UK2Node_CallDelegate::StaticClass() :
+                    Type == TEXT("AddDelegate") ? UK2Node_AddDelegate::StaticClass() :
+                    Type == TEXT("RemoveDelegate") ? UK2Node_RemoveDelegate::StaticClass() : UK2Node_ClearDelegate::StaticClass();
+                auto* Node = NewObject<UK2Node_BaseMCDelegate>(&Graph,NodeClass,NAME_None,RF_Transient);
+                Node->SetFromProperty(Delegate,OwnerName.IsEmpty(),Owner);
                 Node->AllocateDefaultPins();
                 return Node;
             }
             if (Type == TEXT("IfThenElse") && Member.IsEmpty() && OwnerName.IsEmpty())
             {
                 auto* Node = NewObject<UK2Node_IfThenElse>(&Graph, NAME_None, RF_Transient);
+                Node->AllocateDefaultPins();
+                return Node;
+            }
+            if (Type == TEXT("Sequence") && Member.IsEmpty() && OwnerName.IsEmpty())
+            {
+                int32 Outputs = 2;
+                if (Data.HasField(TEXT("outputs")) && (!Data.TryGetNumberField(TEXT("outputs"),Outputs) || Outputs < 2 || Outputs > 128)) return nullptr;
+                auto* Node = NewObject<UK2Node_ExecutionSequence>(&Graph,NAME_None,RF_Transient);
+                Node->AllocateDefaultPins();
+                for (int32 Index = 2; Index < Outputs; ++Index) Node->AddInputPin();
+                return Node;
+            }
+            if (Type == TEXT("Select") && Member.IsEmpty() && OwnerName.IsEmpty())
+            {
+                const auto* Options = ObjectField(Data,TEXT("select"));
+                FEdGraphPinType Index, Result;
+                int32 Count = 0;
+                if (!Options || !HasOnlyFields(*Options,{TEXT("index"),TEXT("result"),TEXT("options"),TEXT("enum")}) ||
+                    !ScriptGraphPinType(StringField(*Options,TEXT("index")),Index) || !ScriptGraphPinType(StringField(*Options,TEXT("result")),Result) ||
+                    !Options->TryGetNumberField(TEXT("options"),Count) || Count < 1 || Count > 128 || Index.IsContainer() || Result.IsContainer()) return nullptr;
+                const auto* Enum = Cast<UEnum>(Index.PinSubCategoryObject.Get());
+                if (Enum ? StringField(*Options,TEXT("enum")) != Enum->GetPathName() : Options->HasField(TEXT("enum")) || Count < 2 ||
+                    (Index.PinCategory != K2::PC_Int && (Index.PinCategory != K2::PC_Boolean || Count != 2))) return nullptr;
+                auto* Node = NewObject<UK2Node_Select>(&Graph,NAME_None,RF_Transient);
+                if (Enum) Node->SetEnum(const_cast<UEnum*>(Enum));
+                Node->AllocateDefaultPins();
+                if (!Enum) for (int32 Option = 2; Option < Count; ++Option) Node->AddInputPin();
+                auto* IndexPin = Node->GetIndexPin();
+                IndexPin->PinType = Index;
+                Node->PinTypeChanged(IndexPin);
+                auto* ResultPin = Node->GetReturnValuePin();
+                ResultPin->PinType = Result;
+                Node->PinTypeChanged(ResultPin);
+                Node->ReconstructNode();
+                TArray<UEdGraphPin*> Pins;
+                Node->GetOptionPins(Pins);
+                if (Pins.Num() != Count) return nullptr;
+                return Node;
+            }
+            if (const auto* Options = ObjectField(Data,TEXT("switch")))
+            {
+                bool bDefault;
+                if (!Member.IsEmpty() || !OwnerName.IsEmpty() || !Options->TryGetBoolField(TEXT("default"),bDefault)) return nullptr;
+                UK2Node_Switch* Node = nullptr;
+                if (Type == TEXT("SwitchEnum"))
+                {
+                    auto* Enum = LoadObject<UEnum>(nullptr,*StringField(*Options,TEXT("enum")));
+                    if (!Enum || !HasOnlyFields(*Options,{TEXT("default"),TEXT("enum")})) return nullptr;
+                    auto* Switch = NewObject<UK2Node_SwitchEnum>(&Graph,NAME_None,RF_Transient);
+                    Switch->SetEnum(Enum);
+                    Node = Switch;
+                }
+                else
+                {
+                    const FValues* List = nullptr;
+                    if (!Options->TryGetArrayField(TEXT("cases"),List)) return nullptr;
+                    TArray<FName> Names;
+                    for (const auto& Value : *List)
+                    {
+                        FString Name;
+                        if (!Value->TryGetString(Name) || Name.IsEmpty() || Name.Len() >= NAME_SIZE || FName(*Name) == TEXT("Default") || Names.Contains(FName(*Name))) return nullptr;
+                        Names.Add(FName(*Name));
+                    }
+                    if (Type == TEXT("SwitchInteger"))
+                    {
+                        int32 Start;
+                        if (!Options->TryGetNumberField(TEXT("start"),Start) || !HasOnlyFields(*Options,{TEXT("default"),TEXT("start"),TEXT("cases")})) return nullptr;
+                        auto* Switch = NewObject<UK2Node_SwitchInteger>(&Graph,NAME_None,RF_Transient);
+                        Switch->StartIndex = Start;
+                        Switch->bHasDefaultPin = bDefault;
+                        Switch->AllocateDefaultPins();
+                        for (int32 Index = 0; Index < Names.Num(); ++Index)
+                        {
+                            const int64 Number = static_cast<int64>(Start) + Index;
+                            if (Number > MAX_int32 || Names[Index] != Switch->GetPinNameGivenIndex(static_cast<int32>(Number))) return nullptr;
+                            Switch->CreatePin(EGPD_Output,K2::PC_Exec,Names[Index]);
+                        }
+                        return Switch;
+                    }
+                    if (Type == TEXT("SwitchName") && HasOnlyFields(*Options,{TEXT("default"),TEXT("cases")}))
+                    {
+                        auto* Switch = NewObject<UK2Node_SwitchName>(&Graph,NAME_None,RF_Transient);
+                        Switch->PinNames = MoveTemp(Names);
+                        Node = Switch;
+                    }
+                    if (Type == TEXT("SwitchString") && HasOnlyFields(*Options,{TEXT("default"),TEXT("cases"),TEXT("caseSensitive")}))
+                    {
+                        bool bCaseSensitive;
+                        if (!Options->TryGetBoolField(TEXT("caseSensitive"),bCaseSensitive)) return nullptr;
+                        auto* Switch = NewObject<UK2Node_SwitchString>(&Graph,NAME_None,RF_Transient);
+                        Switch->PinNames = MoveTemp(Names);
+                        Switch->bIsCaseSensitive = bCaseSensitive;
+                        Node = Switch;
+                    }
+                }
+                if (!Node) return nullptr;
+                Node->bHasDefaultPin = bDefault;
                 Node->AllocateDefaultPins();
                 return Node;
             }
@@ -393,9 +937,11 @@ namespace BlueprintScript
                 A.bHidden == B.bHidden && A.bNotConnectable == B.bNotConnectable &&
                 A.bDefaultValueIsReadOnly == B.bDefaultValueIsReadOnly && A.bDefaultValueIsIgnored == B.bDefaultValueIsIgnored &&
                 A.bAdvancedView == B.bAdvancedView && A.bAllowFriendlyName == B.bAllowFriendlyName &&
-                A.PinFriendlyName.EqualTo(B.PinFriendlyName) && !A.bOrphanedPin && !A.bDeprecated && !A.ParentPin &&
-                A.SubPins.IsEmpty() && !A.ReferencePassThroughConnection && !A.PersistentGuid.IsValid() && !A.IsSnapped() &&
+                A.PinFriendlyName.EqualTo(B.PinFriendlyName) && !A.bOrphanedPin && !A.bDeprecated &&
+                (A.ParentPin ? B.ParentPin && A.ParentPin->PinName == B.ParentPin->PinName : !B.ParentPin) &&
+                A.SubPins.Num() == B.SubPins.Num() && !A.ReferencePassThroughConnection && !A.PersistentGuid.IsValid() && !A.IsSnapped() &&
                 (A.AutogeneratedDefaultValue == B.AutogeneratedDefaultValue ||
+                    (A.GetOwningNode()->IsA<UK2Node_PromotableOperator>() && !A.LinkedTo.IsEmpty()) ||
                     (A.GetOwningNode()->IsA<UK2Node_FunctionResult>() && A.Direction == EGPD_Input &&
                         A.PinType.PinCategory != K2::PC_Exec));
         }
@@ -413,7 +959,9 @@ namespace BlueprintScript
 
         bool SameDefault(const UEdGraphPin& A, const UEdGraphPin& B)
         {
-            return EffectiveResultDefault(A) == EffectiveResultDefault(B) &&
+            const bool bLinkedOperatorPin = !A.LinkedTo.IsEmpty() && A.GetOwningNode()->IsA<UK2Node_PromotableOperator>() &&
+                A.DefaultValue == A.AutogeneratedDefaultValue && B.DefaultValue == B.AutogeneratedDefaultValue;
+            return (EffectiveResultDefault(A) == EffectiveResultDefault(B) || bLinkedOperatorPin) &&
                 A.DefaultObject == B.DefaultObject && A.DefaultTextValue.IdenticalTo(B.DefaultTextValue);
         }
 
@@ -434,6 +982,24 @@ namespace BlueprintScript
             UEdGraphPin* Input = FindUniquePin(Node, Name, EGPD_Input);
             UEdGraphPin* Output = FindUniquePin(Node, Name, EGPD_Output);
             return Input && Output ? nullptr : Input ? Input : Output;
+        }
+
+        bool ApplySplitPins(UEdGraphNode& Node, const FJsonObject& Data)
+        {
+            const FValues* Names = nullptr;
+            if (!Data.TryGetArrayField(TEXT("split"),Names)) return !Data.HasField(TEXT("split"));
+            const auto* Schema = CastChecked<K2>(Node.GetGraph()->GetSchema());
+            for (const auto& Name : *Names)
+            {
+                FString Value;
+                if (!Name->TryGetString(Value)) return false;
+                auto* Pin = FindUniquePin(Node,Value);
+                if (!Pin || !Pin->SubPins.IsEmpty() || !Schema->CanSplitStructPin(*Pin)) return false;
+                // Staging nodes are not in the graph's live node array.
+                Schema->SplitPin(Pin,false);
+                if (Pin->SubPins.IsEmpty()) return false;
+            }
+            return true;
         }
 
         bool SamePins(const UEdGraphNode& Node, const UEdGraphNode& Generated, bool Defaults)
@@ -470,7 +1036,8 @@ namespace BlueprintScript
                 TEXT("EnabledState"), TEXT("bUserSetEnabledState"), TEXT("bDisplayAsDisabled"), TEXT("NodeComment"),
                 TEXT("bCommentBubblePinned"), TEXT("bCommentBubbleVisible"), TEXT("AdvancedPinDisplay"),
                 TEXT("ErrorType"), TEXT("ErrorMsg"), TEXT("bHasCompilerMessage"), TEXT("FunctionReference"),
-                TEXT("EventReference"), TEXT("VariableReference"), TEXT("CustomFunctionName")
+                TEXT("EventReference"), TEXT("VariableReference"), TEXT("CustomFunctionName"), TEXT("MacroGraphReference"), TEXT("DelegateReference"), TEXT("TimelineGuid"),
+                TEXT("BoundGraph"), TEXT("InputSinkNode"), TEXT("OutputSourceNode")
             };
             for (TFieldIterator<FProperty> It(A.GetClass()); It; ++It)
             {
@@ -621,13 +1188,17 @@ namespace BlueprintScript
         bool CaptureNode(const UBlueprint& BP, const UEdGraphNode& Node, FJsonObject& Data)
         {
             if (!DescribeIdentity(Node, Data)) return false;
+            FValues Split;
+            for (const auto* Pin : Node.Pins)
+                if (Pin && !Pin->SubPins.IsEmpty()) Split.Add(MakeShared<FJsonValueString>(Pin->PinName.ToString()));
+            if (!Split.IsEmpty()) Data.SetArrayField(TEXT("split"),MoveTemp(Split));
             auto* Generated = BuildNode(BP, *Node.GetGraph(), Data, {}, &Node);
             if (!Generated)
             {
                 UE_LOG(LogTemp, Verbose, TEXT("Graph node signature cannot be regenerated: %s"), *Node.GetPathName());
                 return false;
             }
-            if (!SamePins(Node, *Generated, false) || !SameOtherProperties(Node, *Generated)) return false;
+            if (!ApplySplitPins(*Generated,Data) || !SamePins(Node, *Generated, false) || !SameOtherProperties(Node, *Generated)) return false;
             CaptureLayout(Node, *Generated, Data);
             auto Defaults = MakeShared<FJsonObject>();
             for (const auto* Pin : Node.Pins)
@@ -699,8 +1270,19 @@ namespace BlueprintScript
                     if (!Pin || Pin->LinkedTo.Contains(Source) || Schema.CanCreateConnection(Source, Pin).Response != CONNECT_RESPONSE_MAKE)
                     {
                         Issue = From + TEXT(" -> ") + Address;
+                        if (!Pin)
+                        {
+                            FString TargetKey, Missing;
+                            Address.Split(TEXT("."), &TargetKey, &Missing);
+                            if (const auto* Node = Nodes.FindRef(TargetKey))
+                                for (const auto* Candidate : Node->Pins)
+                                    if (Candidate) Issue += TEXT(" [") + Candidate->PinName.ToString() + TEXT("]");
+                        }
+                        else Issue += TEXT(" ") + Schema.CanCreateConnection(Source, Pin).Message.ToString();
                         return false;
                     }
+                    // These pins belong to the prepared nodes. Apply the schema-validated
+                    // link without editing the live graph or converting ghost nodes.
                     Source->LinkedTo.Add(Pin);
                     Pin->LinkedTo.Add(Source);
                 }
@@ -712,8 +1294,7 @@ namespace BlueprintScript
         {
             auto Left = MakeShared<FJsonObject>();
             auto Right = MakeShared<FJsonObject>();
-            return DescribeIdentity(A, *Left) && DescribeIdentity(B, *Right) &&
-                FJsonValue::CompareEqual(FJsonValueObject(Left), FJsonValueObject(Right));
+            return DescribeIdentity(A, *Left) && DescribeIdentity(B, *Right) && FJsonValue::CompareEqual(FJsonValueObject(Left), FJsonValueObject(Right));
         }
 
         bool SameLayout(const UEdGraphNode& A, const UEdGraphNode& B)
@@ -752,12 +1333,255 @@ namespace BlueprintScript
         }
     }
 
-    bool CaptureStructuredGraph(const UBlueprint& BP, const UEdGraph& Graph, FJsonObject& Data)
+    static UEnum* NativeGraphEnum(const FString& Name)
     {
-        if (Graph.Schema != K2::StaticClass() || !Graph.SubGraphs.IsEmpty()) return false;
+        UEnum* Match = nullptr;
+        for (TObjectIterator<UEnum> It; It; ++It)
+            if (It->GetName().Equals(Name,ESearchCase::CaseSensitive) && It->GetOutermost()->GetName().StartsWith(TEXT("/Script/")))
+            {
+                if (Match) return nullptr;
+                Match = *It;
+            }
+        return Match;
+    }
+
+    FString ScriptGraphPinName(const FEdGraphPinType& Pin)
+    {
+        if (Pin.bIsConst || Pin.bIsWeakPointer || Pin.bIsUObjectWrapper) return {};
+        FEdGraphPinType Base = Pin;
+        Base.bIsReference = false;
+        Base.ContainerType = EPinContainerType::None;
+        FString Name = SimplePinName(Base);
+        if (Pin.PinCategory == K2::PC_Object || Pin.PinCategory == K2::PC_Interface)
+        {
+            const auto* Class = Cast<UClass>(Pin.PinSubCategoryObject.Get());
+            if (!Class) return {};
+            Name = ClassName(Class->GetAuthoritativeClass());
+            if (!Name.StartsWith(TEXT("UE."))) Name = TEXT("BS.Object<\"") + Name + TEXT("\">");
+        }
+        else if (Pin.PinCategory == K2::PC_Byte)
+        {
+            const auto* Enum = Cast<UEnum>(Pin.PinSubCategoryObject.Get());
+            if (!Enum) return {};
+            Name = NativeGraphEnum(Enum->GetName()) == Enum ? TEXT("UE.") + Enum->GetName() : TEXT("BS.Enum<\"") + Enum->GetPathName() + TEXT("\">");
+        }
+        else if (Pin.PinCategory == K2::PC_Struct)
+        {
+            const auto* Struct = Cast<UScriptStruct>(Pin.PinSubCategoryObject.Get());
+            if (!Struct) return {};
+            Name = TEXT("BS.Struct<\"") + Struct->GetPathName() + TEXT("\">");
+        }
+        if (Name.IsEmpty() || (Pin.ContainerType != EPinContainerType::None && Pin.ContainerType != EPinContainerType::Array)) return {};
+        if (Pin.ContainerType == EPinContainerType::Array) Name += TEXT("[]");
+        return Pin.bIsReference ? TEXT("BS.Ref<") + Name + TEXT(">") : Name;
+    }
+
+    bool ScriptGraphPinType(const FString& Name, FEdGraphPinType& Pin)
+    {
+        if (Name.StartsWith(TEXT("BS.Ref<")) && Name.EndsWith(TEXT(">")))
+        {
+            if (!ScriptGraphPinType(Name.Mid(7,Name.Len()-8),Pin) || Pin.bIsReference) return false;
+            Pin.bIsReference = true;
+            return true;
+        }
+        if (Name.EndsWith(TEXT("[]")))
+        {
+            if (!ScriptGraphPinType(Name.LeftChop(2),Pin) || Pin.IsContainer() || Pin.bIsReference) return false;
+            Pin.ContainerType = EPinContainerType::Array;
+            return true;
+        }
+        if (Name.StartsWith(TEXT("UE.")))
+        {
+            if (UClass* Class = NativeScriptType(Name))
+            {
+                Pin.PinCategory = Class->HasAnyClassFlags(CLASS_Interface) ? K2::PC_Interface : K2::PC_Object;
+                Pin.PinSubCategoryObject = Class;
+                return true;
+            }
+            if (UEnum* Enum = NativeGraphEnum(Name.Mid(3)))
+            {
+                Pin.PinCategory = K2::PC_Byte;
+                Pin.PinSubCategoryObject = Enum;
+                return true;
+            }
+            return false;
+        }
+        if (!SimplePinType(Name,Pin) && !Values::Pin(Name,Pin)) return false;
+        if (Pin.PinCategory == K2::PC_Object)
+            if (const UClass* Class = Cast<UClass>(Pin.PinSubCategoryObject.Get()); Class && Class->HasAnyClassFlags(CLASS_Interface))
+                Pin.PinCategory = K2::PC_Interface;
+        return true;
+    }
+
+    void DescribeReadableGraphTypes(const UBlueprint* BP, const FString& Source, FJsonObject& Request)
+    {
+        if (!Source.Contains(TEXT("@BS.Function")) && !Source.Contains(TEXT("override ")) &&
+            !Source.Contains(TEXT("@BS.Implement")) && !Source.Contains(TEXT("@BS.Event")) &&
+            !Source.Contains(TEXT("@BS.Construction")) && !Source.Contains(TEXT("@BS.GraphData"))) return;
+        static const FRegexPattern Identifier(TEXT("[A-Za-z_][A-Za-z_0-9]*"));
+        FRegexMatcher Match(Identifier, Source);
+        TSet<FString> Names;
+        while (Match.FindNext()) Names.Add(Match.GetCaptureGroup(0));
+        auto Types = MakeShared<FJsonObject>();
+        auto Enums = MakeShared<FJsonObject>();
+        TArray<const UClass*> Pending;
+        TMap<FString, const UClass*> Native;
+        TSet<FString> AmbiguousNative;
+        TSet<const UClass*> Seen;
+        for (TObjectIterator<UClass> It; It; ++It)
+            if (It->HasAnyClassFlags(CLASS_Native))
+            {
+                const FString Name = It->GetName();
+                if (auto** Entry = Native.Find(Name)) { *Entry = nullptr; AmbiguousNative.Add(Name); }
+                else Native.Add(Name,*It);
+            }
+        auto ClassType = [&](const UClass* Class)
+        {
+            Class = Class->GetAuthoritativeClass();
+            if (!Seen.Contains(Class))
+            {
+                Seen.Add(Class);
+                Pending.Add(Class);
+            }
+            return !AmbiguousNative.Contains(Class->GetName()) && Native.FindRef(Class->GetName()) == Class ?
+                TEXT("UE.") + Class->GetName() : Class->GetPathName();
+        };
+        TMap<FString, const UEnum*> NativeEnums;
+        TSet<FString> AmbiguousEnums;
+        for (TObjectIterator<UEnum> It; It; ++It)
+            if (It->GetOutermost()->GetName().StartsWith(TEXT("/Script/")))
+            {
+                if (NativeEnums.Contains(It->GetName())) AmbiguousEnums.Add(It->GetName());
+                NativeEnums.Add(It->GetName(),*It);
+            }
+        auto EnumType = [&](const UEnum* Enum)
+        {
+            const FString Name = NativeEnums.FindRef(Enum->GetName()) == Enum && !AmbiguousEnums.Contains(Enum->GetName()) ?
+                TEXT("UE.") + Enum->GetName() : TEXT("BS.Enum<\"") + Enum->GetPathName() + TEXT("\">");
+            if (!Enums->HasField(Name))
+            {
+                auto Row = MakeShared<FJsonObject>();
+                Row->SetStringField(TEXT("path"), Enum->GetPathName());
+                FValues Entries;
+                for (int32 Index = 0; Index + 1 < Enum->NumEnums(); ++Index)
+                    if (!Enum->HasMetaData(TEXT("Hidden"),Index) && !Enum->HasMetaData(TEXT("Spacer"),Index))
+                    {
+                        auto Item = MakeShared<FJsonObject>();
+                        Item->SetStringField(TEXT("name"),Enum->GetNameStringByIndex(Index));
+                        Item->SetStringField(TEXT("pin"),Enum->GetNameStringByIndex(Index));
+                        Item->SetStringField(TEXT("value"),Enum->GetNameByIndex(Index).ToString());
+                        Entries.Add(MakeShared<FJsonValueObject>(Item));
+                    }
+                Row->SetArrayField(TEXT("entries"),MoveTemp(Entries));
+                Enums->SetObjectField(Name,Row);
+            }
+            return Name;
+        };
+        auto PinType = [&](FEdGraphPinType Pin)
+        {
+            const auto Container = Pin.ContainerType;
+            const bool bRef = Pin.bIsReference;
+            Pin.ContainerType = EPinContainerType::None;
+            Pin.bIsReference = Pin.bIsConst = false;
+            FString Type = ScriptGraphPinName(Pin);
+            if (const UClass* Object = Cast<UClass>(Pin.PinSubCategoryObject.Get()); Object &&
+                (Pin.PinCategory == K2::PC_Object || Pin.PinCategory == K2::PC_Interface)) ClassType(Object);
+            if (const UEnum* Enum = Cast<UEnum>(Pin.PinSubCategoryObject.Get()); Enum && Pin.PinCategory == K2::PC_Byte)
+                Type = EnumType(Enum);
+            if (Type.IsEmpty() || (Container != EPinContainerType::None && Container != EPinContainerType::Array)) return FString();
+            if (Container == EPinContainerType::Array) Type += TEXT("[]");
+            return bRef ? TEXT("BS.Ref<") + Type + TEXT(">") : Type;
+        };
+        const auto* Schema = GetDefault<K2>();
+        for (const FString& Name : Names)
+        {
+            if (!Source.Contains(TEXT("UE.") + Name,ESearchCase::CaseSensitive)) continue;
+            if (!AmbiguousNative.Contains(Name)) if (const UClass* Class = Native.FindRef(Name)) ClassType(Class);
+            if (const UEnum* Enum = NativeEnums.FindRef(Name); Enum && !AmbiguousEnums.Contains(Name)) EnumType(Enum);
+        }
+        auto Reflection = MakeShared<FJsonObject>();
+        if (BP && SelfClass(*BP)) Reflection->SetStringField(TEXT("self"),ClassType(SelfClass(*BP)));
+        for (int32 Index = 0; Index < Pending.Num(); ++Index)
+        {
+            const UClass* Class = Pending[Index];
+            auto Members = MakeShared<FJsonObject>();
+            for (TFieldIterator<FProperty> It(Class,EFieldIterationFlags::None); It; ++It)
+            {
+                FEdGraphPinType Pin;
+                if (!Names.Contains(It->GetName()) || !It->HasAnyPropertyFlags(CPF_BlueprintVisible) ||
+                    It->HasAnyPropertyFlags(CPF_BlueprintAssignable) || !Schema->ConvertPropertyToPinType(*It, Pin)) continue;
+                const FString Type = PinType(Pin);
+                if (Type.IsEmpty()) continue;
+                auto Property = MakeShared<FJsonObject>();
+                Property->SetStringField(TEXT("type"),Type);
+                if (It->HasAnyPropertyFlags(CPF_BlueprintReadOnly)) Property->SetBoolField(TEXT("readOnly"),true);
+                Members->SetObjectField(It->GetName(),Property);
+            }
+            for (TFieldIterator<UFunction> It(Class,EFieldIterationFlags::None); It; ++It)
+            {
+                const UFunction& Function = **It;
+                const bool bCallable = K2::CanUserKismetCallFunction(&Function);
+                const bool bEvent = K2::FunctionCanBePlacedAsEvent(&Function);
+                if (!Names.Contains(Function.GetName()) || (!bCallable && !bEvent) ||
+                    Function.HasMetaData(TEXT("Latent")) || (Function.HasMetaData(TEXT("WorldContext")) && Function.GetPathName() != TEXT("/Script/Engine.KismetSystemLibrary:PrintString")) ||
+                    Function.HasMetaData(TEXT("CustomThunk")) || Function.HasMetaData(TEXT("ArrayParm"))) continue;
+                FValues Inputs, Outputs;
+                // Only the zero-argument form is portable for this development-only call.
+                const bool DefaultPrint = Function.GetPathName() == TEXT("/Script/Engine.KismetSystemLibrary:PrintString");
+                bool bSupported = true;
+                for (TFieldIterator<FProperty> Param(&Function); !DefaultPrint && Param && Param->HasAnyPropertyFlags(CPF_Parm); ++Param)
+                {
+                    FEdGraphPinType Pin;
+                    const FString Type = Schema->ConvertPropertyToPinType(*Param,Pin) ? PinType(Pin) : FString();
+                    if (Type.IsEmpty()) { bSupported = false; break; }
+                    auto Parameter = MakeShared<FJsonObject>();
+                    Parameter->SetStringField(TEXT("name"),Param->GetName());
+                    Parameter->SetStringField(TEXT("type"),Type);
+                    if (Param->HasAnyPropertyFlags(CPF_ReturnParm) ||
+                        (Param->HasAnyPropertyFlags(CPF_OutParm) && !Param->HasAnyPropertyFlags(CPF_ReferenceParm)))
+                        Outputs.Add(MakeShared<FJsonValueObject>(Parameter));
+                    else
+                    {
+                        FString Default;
+                        if (K2::FindFunctionParameterDefaultValue(&Function,*Param,Default))
+                            Parameter->SetStringField(TEXT("default"),Default);
+                        if (Param->HasAnyPropertyFlags(CPF_RequiredParm)) Parameter->SetBoolField(TEXT("required"),true);
+                        Inputs.Add(MakeShared<FJsonValueObject>(Parameter));
+                    }
+                }
+                if (!bSupported) continue;
+                auto Call = MakeShared<FJsonObject>();
+                Call->SetArrayField(TEXT("inputs"),MoveTemp(Inputs));
+                Call->SetArrayField(TEXT("outputs"),MoveTemp(Outputs));
+                Call->SetBoolField(TEXT("pure"),Function.HasAnyFunctionFlags(FUNC_BlueprintPure));
+                Call->SetBoolField(TEXT("static"),Function.HasAnyFunctionFlags(FUNC_Static));
+                if (!bCallable) Call->SetBoolField(TEXT("callable"),false);
+                if (bEvent) Call->SetBoolField(TEXT("event"),true);
+                Members->SetObjectField(Function.GetName(),Call);
+            }
+            auto Type = MakeShared<FJsonObject>();
+            Type->SetObjectField(TEXT("members"),Members);
+            if (const UClass* Base = Class->GetSuperClass()) Type->SetStringField(TEXT("base"),ClassType(Base));
+            Types->SetObjectField(ClassType(Class),Type);
+        }
+        Reflection->SetObjectField(TEXT("classes"),Types);
+        Reflection->SetObjectField(TEXT("enums"),Enums);
+        Request.SetObjectField(TEXT("reflection"),Reflection);
+    }
+
+    bool CaptureStructuredGraph(const UBlueprint& BP, const UEdGraph& Graph, FJsonObject& Data, FString* Issue)
+    {
+        auto Fail = [&](const FString& Reason)
+        {
+            if (Issue) *Issue = Reason;
+            return false;
+        };
+        if (Graph.Schema != K2::StaticClass()) return Fail(TEXT("Unsupported graph schema."));
+        for (const UEdGraph* Child : Graph.SubGraphs)
+            if (!Child || !Cast<UK2Node_Composite>(Child->GetOuter())) return Fail(TEXT("Nested graph has no owning collapsed node."));
         TArray<UK2Node_FunctionEntry*> Entries;
         Graph.GetNodesOfClass(Entries);
-        if (Entries.Num() > 1) return false;
+        if (Entries.Num() > 1) return Fail(TEXT("Multiple function entries."));
         auto Nodes = MakeShared<FJsonObject>();
         auto Links = MakeShared<FJsonObject>();
         FNodes Keys = NodeKeys(Graph);
@@ -765,10 +1589,17 @@ namespace BlueprintScript
         for (const auto& Pair : Keys)
         {
             auto Node = MakeShared<FJsonObject>();
-            if (!CaptureNode(BP, *Pair.Value, *Node)) return false;
+            if (!CaptureNode(BP, *Pair.Value, *Node))
+            {
+                TArray<FString> Pins;
+                for (const auto* Pin : Pair.Value->Pins)
+                    if (Pin) Pins.Add(Pin->PinName.ToString());
+                return Fail(FString::Printf(TEXT("Node %s (%s), pins [%s] require a supported node declaration."),
+                    *Pair.Key,*Pair.Value->GetClass()->GetName(),*FString::Join(Pins,TEXT(", "))));
+            }
             Nodes->SetObjectField(Pair.Key, Node);
         }
-        if (!CaptureLinks(Keys, *Links)) return false;
+        if (!CaptureLinks(Keys, *Links)) return Fail(TEXT("Connections contain an ambiguous or unresolved pin."));
         Data.SetObjectField(TEXT("nodes"), Nodes);
         if (!Links->Values.IsEmpty()) Data.SetObjectField(TEXT("links"), Links);
         return true;
@@ -777,8 +1608,35 @@ namespace BlueprintScript
     bool PrepareStructuredGraphs(const UBlueprint& BP, TArray<FStructuredGraphEdit>& Edits, bool CreatingBlueprint, FText& Problem)
     {
         FEvents Events;
+        FMacroNodes Macros;
+        TArray<FStructuredGraphEdit*> Ordered;
+        TMap<FString,FStructuredGraphEdit*> Definitions;
+        TSet<FStructuredGraphEdit*> Visiting;
         for (auto& Edit : Edits)
+            if (StringField(*Edit.Data,TEXT("kind")) == TEXT("macro")) Definitions.Add(Edit.Graph->GetName(),&Edit);
+        TFunction<bool(FStructuredGraphEdit&)> Order = [&](FStructuredGraphEdit& Edit)
         {
+            if (Ordered.Contains(&Edit)) return true;
+            if (Visiting.Contains(&Edit)) return false;
+            Visiting.Add(&Edit);
+            const auto* Nodes = ObjectField(*Edit.Data,TEXT("nodes"));
+            if (!Nodes) return false;
+            for (const auto& Pair : Nodes->Values)
+                if (const auto* Node = ObjectField(*Nodes,*Pair.Key))
+                    if (auto* Macro = Definitions.FindRef(StringField(*Node,TEXT("macro"))); Macro && !Order(*Macro)) return false;
+            Visiting.Remove(&Edit);
+            Ordered.Add(&Edit);
+            return true;
+        };
+        for (auto& Edit : Edits)
+            if (!Order(Edit))
+            {
+                Problem = FText::FromString(TEXT("Cyclic Blueprint macro reference: ") + Edit.Graph->GetName());
+                return false;
+            }
+        for (auto* Item : Ordered)
+        {
+            auto& Edit = *Item;
             const auto* Nodes = ObjectField(*Edit.Data, TEXT("nodes"));
             if (!Nodes) return false;
             for (const auto& Pair : Nodes->Values)
@@ -794,8 +1652,9 @@ namespace BlueprintScript
                 Events.Add(Name, Data);
             }
         }
-        for (auto& Edit : Edits)
+        for (auto* Item : Ordered)
         {
+            auto& Edit = *Item;
             auto Fail = [&](const FString& Issue)
             {
                 Problem = FText::FromString(TEXT("Blueprint graph ") + Edit.Graph->GetName() + TEXT(": ") + Issue);
@@ -803,25 +1662,32 @@ namespace BlueprintScript
             };
             UEdGraph& Graph = *Edit.Graph;
             const FString Kind = StringField(*Edit.Data, TEXT("kind"));
-            if (!Graph.SubGraphs.IsEmpty() || Graph.Schema != K2::StaticClass() || Kind == TEXT("macro") || Kind == TEXT("subgraph"))
+            if (Graph.Schema != K2::StaticClass())
                 return Fail(TEXT("unsupported graph schema or nested graphs"));
             FJsonObject Before;
-            if (!CreatingBlueprint && !CaptureStructuredGraph(BP, Graph, Before))
-                return Fail(TEXT("current graph contains nodes or properties that require native node text"));
-            Edit.Existing = NodeKeys(Graph);
+            FString CaptureIssue;
+            if (!CreatingBlueprint && !Edit.Data->HasField(TEXT("timelineChanged")) && !CaptureStructuredGraph(BP, Graph, Before,&CaptureIssue))
+                return Fail(CaptureIssue);
+            Edit.Existing = NodeKeys(Edit.BaselineGraph ? *Edit.BaselineGraph : Graph);
             Edit.OriginalNodes = Graph.Nodes;
-            int32 Entries = 0, Results = 0;
+            Edit.OriginalSubGraphs = Graph.SubGraphs;
+            if (Edit.BaselineGraph)
+                for (UEdGraphNode* Original : Edit.BaselineGraph->Nodes)
+                    if (Original && Original->IsA<UEdGraphNode_Comment>())
+                        Edit.OriginalNodes.Add(DuplicateObject(Original,&Graph));
+            int32 Entries = 0, Results = 0, TunnelInputs = 0, TunnelOutputs = 0;
             const auto& Nodes = *ObjectField(*Edit.Data, TEXT("nodes"));
             for (const auto& Pair : Nodes.Values)
             {
                 const FString Key(*Pair.Key);
                 const auto* NodeData = ObjectField(Nodes, *Pair.Key);
                 if (Key.IsEmpty() || Key.Contains(TEXT(".")) || !NodeData ||
-                    !HasOnlyFields(*NodeData, {TEXT("type"), TEXT("member"), TEXT("owner"), TEXT("pos"), TEXT("size"),
+                    !HasOnlyFields(*NodeData, {TEXT("type"), TEXT("member"), TEXT("owner"), TEXT("pos"), TEXT("size"), TEXT("outputs"), TEXT("switch"), TEXT("direction"), TEXT("macro"), TEXT("arrayType"),
+                        TEXT("component"), TEXT("input"), TEXT("network"), TEXT("select"), TEXT("timeline"), TEXT("local"), TEXT("subgraph"), TEXT("split"),
                         TEXT("state"), TEXT("comment"), TEXT("properties"), TEXT("pins"), TEXT("defaults")}))
                     return Fail(TEXT("invalid node ") + Key);
-                auto* Node = BuildNode(BP, Graph, *NodeData, Events, Edit.Existing.FindRef(Key));
-                if (!Node || !ApplyLayout(*Node, *NodeData)) return Fail(TEXT("cannot reconstruct node ") + Key);
+                auto* Node = BuildNode(BP, Graph, *NodeData, Events, Edit.Existing.FindRef(Key),&Macros,&Edit.NestedKeys);
+                if (!Node || !ApplySplitPins(*Node,*NodeData) || !ApplyLayout(*Node, *NodeData)) return Fail(TEXT("cannot reconstruct node ") + Key);
                 if (const FJsonObject* Defaults = ObjectField(*NodeData, TEXT("defaults")))
                     for (const auto& Default : Defaults->Values)
                     {
@@ -832,6 +1698,12 @@ namespace BlueprintScript
                 else if (NodeData->HasField(TEXT("defaults"))) return Fail(TEXT("invalid defaults table for ") + Key);
                 Entries += Node->IsA<UK2Node_FunctionEntry>();
                 Results += Node->IsA<UK2Node_FunctionResult>();
+                if (Node->GetClass() == UK2Node_Tunnel::StaticClass())
+                {
+                    const auto& Tunnel = *CastChecked<UK2Node_Tunnel>(Node);
+                    TunnelInputs += Tunnel.bCanHaveInputs;
+                    TunnelOutputs += Tunnel.bCanHaveOutputs;
+                }
                 if (const auto* Existing = Edit.Existing.FindRef(Key))
                 {
                     Node->NodeGuid = Existing->NodeGuid;
@@ -844,7 +1716,10 @@ namespace BlueprintScript
                 if (!Node->NodeGuid.IsValid()) Node->CreateNewGuid();
                 Edit.Prepared.Add(Key, Node);
             }
-            const bool bFunction = Kind != TEXT("event");
+            const bool bMacro = Kind == TEXT("macro") || Kind == TEXT("subgraph");
+            const bool bFunction = Kind != TEXT("event") && !bMacro;
+            if (bMacro ? TunnelInputs != 1 || TunnelOutputs != 1 : TunnelInputs || TunnelOutputs)
+                return Fail(TEXT("invalid graph tunnels"));
             bool bHasResult = false;
             for (const UEdGraphNode* Node : Graph.Nodes) bHasResult |= Node && Node->IsA<UK2Node_FunctionResult>();
             if (bFunction ? Entries != 1 || (bHasResult && Results == 0) : Entries != 0 || Results != 0)
@@ -857,6 +1732,39 @@ namespace BlueprintScript
             }
             else if (Edit.Data->HasField(TEXT("links"))) return Fail(TEXT("invalid links table"));
             CompareGraph(Edit);
+            if (Edit.BaselineGraph) Edit.bChanged = Edit.bLogicChanged = true;
+            if (Edit.Data->HasField(TEXT("timelineChanged"))) Edit.bChanged = Edit.bLogicChanged = true;
+            if (Edit.bLogicChanged && Edit.Data->HasField(TEXT("portable")))
+                for (const auto& Pair : Edit.Existing)
+                {
+                    const auto* Next = Edit.Prepared.FindRef(Pair.Key);
+                    if (Pair.Value->IsA<UK2Node_Timeline>() && (!Next || !Next->IsA<UK2Node_Timeline>()))
+                        return Fail(TEXT("remove the timeline and its references in the Blueprint editor first: ") + Pair.Key);
+                    if (const auto* Composite = Cast<UK2Node_Composite>(Pair.Value); Composite && Composite->BoundGraph &&
+                        (!Next || !SameIdentity(*Pair.Value,*Next)))
+                    {
+                        TArray<UEdGraph*> Children{Composite->BoundGraph};
+                        for (int32 Index = 0; Index < Children.Num(); ++Index)
+                        {
+                            const UEdGraph* Child = Children[Index];
+                            for (UEdGraph* Descendant : Child->SubGraphs) if (Descendant) Children.AddUnique(Descendant);
+                            for (const UEdGraphNode* ChildNode : Child->Nodes)
+                                if (ChildNode && (!ChildNode->NodeComment.IsEmpty() || FKismetDebugUtilities::FindBreakpointForNode(ChildNode,&BP,true)))
+                                    return Fail(TEXT("cannot replace a collapsed graph with a comment or breakpoint: ") + Pair.Key);
+                        }
+                    }
+                    if (Next && SameIdentity(*Pair.Value, *Next) && SamePins(*Pair.Value, *Next, false)) continue;
+                    if (FKismetDebugUtilities::FindBreakpointForNode(Pair.Value, &BP, true) ||
+                        FKismetDebugUtilities::FindPinWatchByPredicate(&BP, [&](const UEdGraphPin* Pin)
+                        {
+                            return Pin && Pin->GetOwningNode() == Pair.Value;
+                        })) return Fail(TEXT("cannot replace a node with a breakpoint or watched pin: ") + Pair.Key);
+                }
+            if (bMacro)
+            {
+                auto& Pins = Macros.Add(&Graph);
+                for (const auto& Pair : Edit.Prepared) Pins.Add(Pair.Value);
+            }
         }
         return true;
     }
@@ -866,12 +1774,17 @@ namespace BlueprintScript
         if (!Edit.bLogicChanged) return;
         Edit.Graph->Modify();
         Edit.Graph->Nodes.Reset();
+        Edit.Graph->SubGraphs.Reset();
+        for (UEdGraphNode* Node : Edit.OriginalNodes)
+            if (Node && Node->IsA<UEdGraphNode_Comment>()) Edit.Graph->Nodes.Add(Node);
         for (const auto& Pair : Edit.Prepared)
         {
             auto* Node = Pair.Value;
             Node->ClearFlags(RF_Transient);
             Node->SetFlags(RF_Transactional);
             Edit.Graph->Nodes.Add(Node);
+            if (const auto* Composite = Cast<UK2Node_Composite>(Node); Composite && Composite->BoundGraph)
+                Edit.Graph->SubGraphs.Add(Composite->BoundGraph);
         }
     }
 
@@ -880,6 +1793,8 @@ namespace BlueprintScript
         if (!Edit.bChanged) return;
         Edit.Graph->Modify();
         auto& Metadata = Edit.Graph->GetOutermost()->GetMetaData();
+        if (Edit.bLogicChanged)
+            for (const auto& Pair : Edit.NestedKeys) Metadata.SetValue(Pair.Key,KeyMetadata,*Pair.Value);
         for (const auto& Pair : Edit.Prepared)
         {
             UEdGraphNode* Node = Edit.bLogicChanged ? Pair.Value : Edit.Existing.FindRef(Pair.Key);

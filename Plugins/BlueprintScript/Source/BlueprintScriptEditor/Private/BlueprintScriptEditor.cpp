@@ -1,4 +1,5 @@
 #include "BlueprintEditor.h"
+#include "ActorScript.h"
 #include "Engine/Blueprint.h"
 #include "UObject/ObjectSaveContext.h"
 #include "UObject/Package.h"
@@ -7,6 +8,8 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "SScriptEditor.h"
 #include "ScriptBinding.h"
+#include "BlueprintScriptSubsystem.h"
+#include "Interfaces/IPluginManager.h"
 #include "Framework/Docking/LayoutExtender.h"
 #include "Framework/Docking/LayoutService.h"
 #include "Dom/JsonObject.h"
@@ -113,6 +116,24 @@ public:
     virtual void StartupModule() override
     {
         if (IsRunningCommandlet()) return;
+        UBlueprintScriptSubsystem::EditorResolver().BindLambda([](const FString& Package) -> FString
+        {
+            const FString Relative = BlueprintScript::PathForPackage(Package);
+            if (Relative.IsEmpty()) return {};
+            const FString File = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / Relative);
+            if (!FPaths::FileExists(File)) return {};
+            const FString Compiler = FPaths::ConvertRelativePathToFull(
+                IPluginManager::Get().FindPlugin(TEXT("BlueprintScript"))->GetBaseDir() / TEXT("Tools/TypeScript/compiler.cjs"));
+            const FString Args = FString::Printf(TEXT("\"%s\" \"%s\""), *Compiler, *File);
+            FString Output, Error;
+            int32 Code = -1;
+            if (!FPlatformProcess::ExecProcess(TEXT("node"), *Args, &Code, &Output, &Error) || Code)
+            {
+                UE_LOG(LogTemp, Error, TEXT("BlueprintScript: Node compile failed for %s (%d): %s %s"), *File, Code, *Error, *Output);
+                return {};
+            }
+            return Output.TrimStartAndEnd() / (FPaths::GetBaseFilename(File) + TEXT(".bindings.json"));
+        });
         if (GEditor) InstallEditorHooks();
         else FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FBlueprintScriptEditorModule::InstallEditorHooks);
     }
@@ -139,8 +160,10 @@ public:
         TabsHandle = Kismet.OnRegisterTabsForEditor().AddLambda(
             [](FWorkflowAllowedTabSet& Tabs, FName, TSharedPtr<FBlueprintEditor> Editor)
             {
-                if (Editor) BlueprintScript::BeginScriptSession(Editor);
-                if (Editor && !Tabs.GetFactory(BlueprintScript::TabId))
+                const auto* BP = Editor ? Editor->GetBlueprintObj() : nullptr;
+                if (!BP || !BlueprintScript::IsSupportedBlueprint(*BP)) return;
+                BlueprintScript::BeginScriptSession(Editor);
+                if (!Tabs.GetFactory(BlueprintScript::TabId))
                 {
                     Tabs.RegisterFactory(MakeShared<BlueprintScript::FScriptTabFactory>(Editor));
                 }
@@ -157,6 +180,7 @@ public:
     virtual void ShutdownModule() override
     {
         if (IsRunningCommandlet()) return;
+        UBlueprintScriptSubsystem::EditorResolver().Unbind();
         FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
         UPackage::PackageSavedWithContextEvent.Remove(SavedHandle);
         FTSTicker::GetCoreTicker().RemoveTicker(FlushHandle);

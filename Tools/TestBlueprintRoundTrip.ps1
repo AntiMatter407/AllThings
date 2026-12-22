@@ -21,6 +21,7 @@ function New-TestProject($stage) {
     if (!(Test-Path "$dir\$ts\ue.d.ts")) {
         Copy-Item "$dir\$ts\sample-ue.d.ts" "$dir\$ts\ue.d.ts"
     }
+    Add-Content "$dir\$ts\ue.d.ts" ([IO.File]::ReadAllText("$root\Scripts\ue.d.ts"))
     Add-Content "$dir\$ts\ue.d.ts" 'declare module "ue" { export class ScriptNestedComponent extends SceneComponent {} }'
     Copy-Item "$root\$ts\node_modules\typescript" "$dir\$ts\node_modules\typescript" -Recurse
     return $dir

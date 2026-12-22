@@ -6,10 +6,7 @@ public class BlueprintScriptRuntime : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
-        PrivateDependencyModuleNames.AddRange(new[] { "Projects", "ScriptEnv", "PapiQuickjs" });
-        if (Target.Configuration == UnrealTargetConfiguration.Development)
-        {
-            RuntimeDependencies.Add("$(PluginDir)/Tests/P1/ActorProbe.js", StagedFileType.UFS);
-        }
+        PrivateDependencyModuleNames.AddRange(new[] { "Projects", "Json", "ScriptEnv", "PapiQuickjs" });
+        RuntimeDependencies.Add("$(PluginDir)/Content/Runtime/dispatch.js", StagedFileType.UFS);
     }
 }

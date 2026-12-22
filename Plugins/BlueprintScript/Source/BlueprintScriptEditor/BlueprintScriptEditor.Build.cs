@@ -9,7 +9,7 @@ public class BlueprintScriptEditor : ModuleRules
         {
             "Core", "CoreUObject", "Engine", "Slate", "SlateCore",
             "UnrealEd", "Kismet", "KismetCompiler", "BlueprintGraph", "BlueprintScriptRuntime",
-            "AssetRegistry", "DeveloperSettings", "InputCore", "Json", "UMG", "RenderCore", "Projects"
+            "AssetRegistry", "DeveloperSettings", "InputCore", "Json", "JsonUtilities", "UMG", "RenderCore", "Projects"
         });
     }
 }

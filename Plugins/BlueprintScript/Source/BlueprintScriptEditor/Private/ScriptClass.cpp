@@ -1,3 +1,5 @@
+#include "BlueprintScriptClass.h"
+#include "ActorScript.h"
 #include "ScriptClass.h"
 #include "Algo/Compare.h"
 #include "ScriptBinding.h"
@@ -98,7 +100,7 @@ namespace BlueprintScript
                     Parent = Source->GeneratedClass;
         }
         else Parent = ResolveScriptClass(Name,*Settings,false);
-        if (!Parent || (Parent!=BP.ParentClass && (!FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent) ||
+        if (!IsSupportedBlueprintClass(Parent) || (Parent!=BP.ParentClass && (!FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent) ||
             Parent->IsChildOf(BP.GeneratedClass) || Parent->IsChildOf(AActor::StaticClass())!=BP.ParentClass->IsChildOf(AActor::StaticClass()))))
             return Reject(TEXT("Invalid or cyclic Blueprint parent: ")+Name);
         TArray<UClass*> Wanted, Removed, Added;
@@ -136,7 +138,9 @@ namespace BlueprintScript
         for (const FString& CategoryText : CategoryNames)
         {
             const FName CategoryName(*CategoryText);
-            if (CategoryName.IsNone() || CategoryOrder.Contains(CategoryName)) return Reject(TEXT("Invalid category order"));
+            // The Editor can store NAME_None as the uncategorized entry in CategorySorting.
+            if ((CategoryName.IsNone() && CategoryText != TEXT("None")) || CategoryOrder.Contains(CategoryName))
+                return Reject(TEXT("Invalid category order"));
             CategoryOrder.Add(CategoryName);
         }
         const UBlueprint* Defaults = BP.GetClass()->GetDefaultObject<UBlueprint>();

@@ -6,5 +6,10 @@ public class AllThings : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
+        PrivateDependencyModuleNames.Add("BlueprintScriptRuntime");
+        if (Target.Configuration == UnrealTargetConfiguration.Development)
+        {
+            RuntimeDependencies.Add("$(ProjectDir)/Tests/BlueprintScript/P1/ActorProbe.js", StagedFileType.UFS);
+        }
     }
 }

@@ -1,4 +1,5 @@
 #include "ScriptFunctions.h"
+#include "StructuredGraphs.h"
 #include "ScriptClass.h"
 #include "Dom/JsonObject.h"
 #include "EdGraph/EdGraph.h"
@@ -31,6 +32,7 @@ namespace BlueprintScript
         {
             FName Name;
             FEdGraphPinType Pin;
+            FString Default;
         };
 
         struct FGraphInfo
@@ -42,8 +44,10 @@ namespace BlueprintScript
             FName Name;
             FGuid Id;
             FString ReturnType = TEXT("void");
+            TArray<FParameter> Outputs;
             TArray<FParameter> Parameters;
             FString Category;
+            TSharedPtr<FJsonObject> Options;
         };
 
         struct FSpec
@@ -52,37 +56,21 @@ namespace BlueprintScript
             FGuid Id;
             FGraphInfo* Existing = nullptr;
             FString ReturnType;
+            TArray<FParameter> Outputs;
             TArray<FParameter> Parameters;
             FString Category;
+            TSharedPtr<FJsonObject> Options;
         };
 
         static bool TypeName(const FEdGraphPinType& Pin, FString& Name)
         {
-            if (Pin.PinCategory == K2::PC_Boolean) Name = TEXT("boolean");
-            else if (Pin.PinCategory == K2::PC_Int) Name = TEXT("BS.int32");
-            else if (Pin.PinCategory == K2::PC_Real && Pin.PinSubCategory == K2::PC_Float) Name = TEXT("BS.float");
-            else if (Pin.PinCategory == K2::PC_Real && Pin.PinSubCategory == K2::PC_Double) Name = TEXT("number");
-            else return false;
-            return Pin.ContainerType == EPinContainerType::None && Pin.PinValueType.TerminalCategory.IsNone() &&
-                !Pin.bIsReference && !Pin.bIsConst;
+            Name = ScriptGraphPinName(Pin);
+            return !Name.IsEmpty();
         }
 
         static bool PinType(const FString& Name, FEdGraphPinType& Pin)
         {
-            if (Name == TEXT("boolean")) Pin.PinCategory = K2::PC_Boolean;
-            else if (Name == TEXT("BS.int32")) Pin.PinCategory = K2::PC_Int;
-            else if (Name == TEXT("BS.float"))
-            {
-                Pin.PinCategory = K2::PC_Real;
-                Pin.PinSubCategory = K2::PC_Float;
-            }
-            else if (Name == TEXT("number"))
-            {
-                Pin.PinCategory = K2::PC_Real;
-                Pin.PinSubCategory = K2::PC_Double;
-            }
-            else return false;
-            return true;
+            return ScriptGraphPinType(Name,Pin);
         }
 
         static TSharedRef<FJsonObject> Managed(const UBlueprint& BP)
@@ -111,6 +99,28 @@ namespace BlueprintScript
                 Info.Name = Graph->GetFName();
                 Info.Id = Graph->GraphGuid;
                 Info.Category = Info.Entry->MetaData.Category.ToString();
+                Info.Options = MakeShared<FJsonObject>();
+                const uint32 Flags = Info.Entry->GetExtraFlags();
+                if (Flags & FUNC_BlueprintPure) Info.Options->SetBoolField(TEXT("pure"),true);
+                if (Flags & FUNC_Const) Info.Options->SetBoolField(TEXT("constant"),true);
+                if (Flags & FUNC_Protected) Info.Options->SetStringField(TEXT("access"),TEXT("protected"));
+                if (Flags & FUNC_Private) Info.Options->SetStringField(TEXT("access"),TEXT("private"));
+                if (!Info.Entry->MetaData.ToolTip.IsEmpty()) Info.Options->SetStringField(TEXT("description"),Info.Entry->MetaData.ToolTip.ToString());
+
+                auto Locals = MakeShared<FJsonObject>();
+                bool bLocalsSupported = true;
+                for (const auto& Local : Info.Entry->LocalVariables)
+                {
+                    FString Type;
+                    if (!TypeName(Local.VarType,Type) || Local.PropertyFlags != (CPF_Edit | CPF_BlueprintVisible) || !Local.MetaDataArray.IsEmpty() ||
+                        Local.Category.ToString() != K2::VR_DefaultCategory.ToString()) { bLocalsSupported = false; break; }
+                    auto Value = MakeShared<FJsonObject>();
+                    Value->SetStringField(TEXT("type"),Type);
+                    if (!Local.DefaultValue.IsEmpty()) Value->SetStringField(TEXT("value"),Local.DefaultValue);
+                    Locals->SetObjectField(Local.VarName.ToString(),Value);
+                }
+                if (!bLocalsSupported) { Result.Pop(); continue; }
+                if (!Locals->Values.IsEmpty()) Info.Options->SetObjectField(TEXT("locals"),Locals);
 
                 bool bSupported = true;
                 for (const TSharedPtr<FUserPinInfo>& UserPin : Info.Entry->UserDefinedPins)
@@ -121,7 +131,7 @@ namespace BlueprintScript
                         bSupported = false;
                         break;
                     }
-                    Info.Parameters.Add({UserPin->PinName, UserPin->PinType});
+                    Info.Parameters.Add({UserPin->PinName, UserPin->PinType, UserPin->PinDefaultValue});
                 }
                 if (!bSupported) { Result.Pop(); continue; }
 
@@ -146,23 +156,30 @@ namespace BlueprintScript
                                 bSupported = false;
                         }
                     }
-                    if (Info.Result->UserDefinedPins.Num() > 1)
-                    {
-                        Result.Pop();
-                        continue;
-                    }
                     for (const TSharedPtr<FUserPinInfo>& UserPin : Info.Result->UserDefinedPins)
                     {
-                        if (!UserPin.IsValid() || UserPin->PinName != K2::PN_ReturnValue)
+                        FString Type;
+                        if (!UserPin.IsValid() || !TypeName(UserPin->PinType,Type) || UserPin->PinType.bIsReference)
                         {
                             bSupported = false;
                             break;
                         }
-                        if (!TypeName(UserPin->PinType, Info.ReturnType)) bSupported = false;
-                        break;
+                        if (UserPin->PinName == K2::PN_ReturnValue) Info.ReturnType = Type;
+                        else Info.Outputs.Add({UserPin->PinName,UserPin->PinType,{}});
                     }
                 }
                 if (!bSupported) { Result.Pop(); continue; }
+                if (!Info.Outputs.IsEmpty())
+                {
+                    auto Outputs = MakeShared<FJsonObject>();
+                    for (const auto& Pin : Info.Outputs)
+                    {
+                        FString Type;
+                        TypeName(Pin.Pin,Type);
+                        Outputs->SetStringField(Pin.Name.ToString(),Type);
+                    }
+                    Info.Options->SetObjectField(TEXT("outputs"),Outputs);
+                }
             }
             return Result;
         }
@@ -173,6 +190,7 @@ namespace BlueprintScript
             Object->SetStringField(TEXT("name"), Info.Name.ToString());
             Object->SetStringField(TEXT("returnType"), Info.ReturnType);
             Object->SetStringField(TEXT("category"), Info.Category);
+            if (Info.Options && !Info.Options->Values.IsEmpty()) Object->SetObjectField(TEXT("options"),Info.Options);
             Object->SetStringField(TEXT("id"), Info.Id.ToString(EGuidFormats::Digits));
             Object->SetBoolField(TEXT("managed"), ManagedRows.HasField(Info.Id.ToString(EGuidFormats::Digits)));
             TArray<TSharedPtr<FJsonValue>> Parameters;
@@ -183,6 +201,16 @@ namespace BlueprintScript
                 auto Item = MakeShared<FJsonObject>();
                 Item->SetStringField(TEXT("name"), Parameter.Name.ToString());
                 Item->SetStringField(TEXT("type"), Type);
+                if (!Parameter.Default.IsEmpty())
+                {
+                    if (Parameter.Pin.PinCategory == K2::PC_Boolean) Item->SetBoolField(TEXT("default"),Parameter.Default.ToBool());
+                    else if (Parameter.Pin.PinCategory == K2::PC_Int || Parameter.Pin.PinCategory == K2::PC_Real)
+                    {
+                        double Number = 0;
+                        if (LexTryParseString(Number,*Parameter.Default) && FMath::IsFinite(Number)) Item->SetNumberField(TEXT("default"),Number);
+                    }
+                    else Item->SetStringField(TEXT("default"),Parameter.Default);
+                }
                 Parameters.Add(MakeShared<FJsonValueObject>(Item));
             }
             Object->SetArrayField(TEXT("parameters"), MoveTemp(Parameters));
@@ -196,6 +224,8 @@ namespace BlueprintScript
             Spec.Name = FName(*Name);
             Spec.ReturnType = Object->GetStringField(TEXT("returnType"));
             Spec.Category = Object->GetStringField(TEXT("category"));
+            const TSharedPtr<FJsonObject>* Options = nullptr;
+            if (Object->TryGetObjectField(TEXT("options"),Options)) Spec.Options = *Options;
             const FString Id = Object->GetStringField(TEXT("id"));
             if (Spec.Name.IsNone() || Name.Len() >= NAME_SIZE ||
                 (!Id.IsEmpty() && (!FGuid::ParseExact(Id, EGuidFormats::Digits, Spec.Id) || !Spec.Id.IsValid())))
@@ -227,7 +257,45 @@ namespace BlueprintScript
                     return false;
                 }
                 ParameterNames.Add(Parameter.Name);
+                if (const auto Default = ParameterObject->TryGetField(TEXT("default")))
+                {
+                    const FName Category = Parameter.Pin.PinCategory;
+                    if (Category == K2::PC_Boolean && Default->Type == EJson::Boolean) Parameter.Default = Default->AsBool() ? TEXT("true") : TEXT("false");
+                    else if (Category == K2::PC_Int && Default->Type == EJson::Number && Default->AsNumber() >= MIN_int32 &&
+                        Default->AsNumber() <= MAX_int32 && Default->AsNumber() == FMath::TruncToDouble(Default->AsNumber()))
+                        Parameter.Default = FString::FromInt(static_cast<int32>(Default->AsNumber()));
+                    else if (Category == K2::PC_Real && Default->Type == EJson::Number && FMath::IsFinite(Default->AsNumber())) Parameter.Default = Default->AsString();
+                    else if ((Category == K2::PC_Name || Category == K2::PC_String) && Default->Type == EJson::String) Parameter.Default = Default->AsString();
+                    else
+                    {
+                        Error = TEXT("Invalid default for Blueprint function parameter: ") + ParameterName;
+                        return false;
+                    }
+                }
             }
+            const TSharedPtr<FJsonObject>* Outputs = nullptr;
+            if (Spec.Options && Spec.Options->TryGetObjectField(TEXT("outputs"),Outputs))
+                for (const auto& Pair : (*Outputs)->Values)
+                {
+                    const FName OutputName(*Pair.Key);
+                    FEdGraphPinType Type;
+                    if (OutputName.IsNone() || Pair.Key.Len() >= NAME_SIZE || OutputName == K2::PN_ReturnValue || OutputName == K2::PN_Execute ||
+                        OutputName == K2::PN_Then || ParameterNames.Contains(OutputName) || !PinType(Pair.Value->AsString(),Type) || Type.bIsReference)
+                    {
+                        Error = TEXT("Invalid Blueprint function output: ") + OutputName.ToString();
+                        return false;
+                    }
+                    ParameterNames.Add(OutputName);
+                    Spec.Outputs.Add({OutputName,Type,{}});
+                }
+            return true;
+        }
+
+        static bool SameOutputs(const FGraphInfo& Graph, const FSpec& Spec)
+        {
+            if (Graph.Outputs.Num() != Spec.Outputs.Num()) return false;
+            for (int32 Index = 0; Index < Graph.Outputs.Num(); ++Index)
+                if (Graph.Outputs[Index].Name != Spec.Outputs[Index].Name || Graph.Outputs[Index].Pin != Spec.Outputs[Index].Pin) return false;
             return true;
         }
 
@@ -236,6 +304,74 @@ namespace BlueprintScript
             for (UEdGraphNode* Node : Graph.Graph->Nodes)
                 if (Node && !Node->IsA<UK2Node_FunctionEntry>() && !Node->IsA<UK2Node_FunctionResult>()) return true;
             return false;
+        }
+
+        static void SetFunctionOptions(UK2Node_FunctionEntry& Entry, const FSpec& Spec)
+        {
+            Entry.Modify();
+            Entry.MetaData.Category = FText::FromString(Spec.Category);
+            const auto* Schema = GetDefault<K2>();
+            for (const auto& Parameter : Spec.Parameters)
+                for (const auto& Definition : Entry.UserDefinedPins)
+                    if (Definition && Definition->PinName == Parameter.Name && Definition->PinDefaultValue != Parameter.Default)
+                    {
+                        Entry.ModifyUserDefinedPinDefaultValue(Definition,Parameter.Default);
+                        if (auto* Pin = Entry.FindPin(Parameter.Name,EGPD_Output)) Schema->SetPinAutogeneratedDefaultValue(Pin,Parameter.Default);
+                    }
+            if (!Spec.Options) return;
+            bool bPure = false, bConst = false;
+            FString Access, Description;
+            Spec.Options->TryGetBoolField(TEXT("pure"),bPure);
+            Spec.Options->TryGetBoolField(TEXT("constant"),bConst);
+            Spec.Options->TryGetStringField(TEXT("access"),Access);
+            Spec.Options->TryGetStringField(TEXT("description"),Description);
+            Entry.MetaData.ToolTip = FText::FromString(Description);
+            constexpr uint32 Mask = FUNC_BlueprintPure | FUNC_Const | FUNC_Public | FUNC_Private | FUNC_Protected;
+            const uint32 Flags = (bPure ? FUNC_BlueprintPure : 0) | (bConst ? FUNC_Const : 0) |
+                (Access == TEXT("private") ? FUNC_Private : Access == TEXT("protected") ? FUNC_Protected : FUNC_Public);
+            Entry.ClearExtraFlags(Mask);
+            Entry.AddExtraFlags(Flags);
+        }
+
+        static bool SetFunctionLocals(UBlueprint& BP, UK2Node_FunctionEntry& Entry, const FSpec& Spec, FText& Problem)
+        {
+            const TSharedPtr<FJsonObject>* Locals = nullptr;
+            if (!Spec.Options || !Spec.Options->TryGetObjectField(TEXT("locals"),Locals)) return true;
+            for (const auto& Local : Entry.LocalVariables)
+                if (!(*Locals)->HasField(Local.VarName.ToString()))
+                {
+                    Problem = FText::FromString(TEXT("Remove referenced Blueprint locals in the Blueprint editor first: ") + Local.VarName.ToString());
+                    return false;
+                }
+            for (const auto& Pair : (*Locals)->Values)
+            {
+                const FName Name(*Pair.Key);
+                const auto Definition = Pair.Value->AsObject();
+                if (auto* Current = Utils::FindLocalVariable(&BP,Entry.GetGraph(),Name))
+                {
+                    FString Type;
+                    FString Default;
+                    Definition->TryGetStringField(TEXT("value"),Default);
+                    if (TypeName(Current->VarType,Type) && Type == Definition->GetStringField(TEXT("type")))
+                    {
+                        Entry.Modify();
+                        Current->DefaultValue = Default;
+                        continue;
+                    }
+                    Problem = FText::FromString(TEXT("Cannot change the type of Blueprint local ") + Name.ToString());
+                    return false;
+                }
+                FString Default;
+                Definition->TryGetStringField(TEXT("value"),Default);
+                FEdGraphPinType Pin;
+                if (Name.IsNone() || Pair.Key.Len() >= NAME_SIZE || !PinType(Definition->GetStringField(TEXT("type")),Pin) ||
+                    Entry.FindPin(Name) || !Utils::AddLocalVariable(&BP,Entry.GetGraph(),Name,Pin,Default))
+                {
+                    Problem = FText::FromString(TEXT("Cannot create Blueprint local ") + Name.ToString());
+                    return false;
+                }
+            }
+            return true;
         }
 
         static bool SetPins(FSpec& Spec, FText& Problem, UBlueprint& BP)
@@ -256,7 +392,7 @@ namespace BlueprintScript
                 }
 
             // Native user-created functions only add a result terminator when they have outputs.
-            if (Spec.ReturnType != TEXT("void"))
+            if (Spec.ReturnType != TEXT("void") || !Spec.Outputs.IsEmpty())
             {
                 if (!Spec.Existing->Result)
                     Spec.Existing->Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Spec.Existing->Entry);
@@ -269,11 +405,17 @@ namespace BlueprintScript
                 ResetPins(*Spec.Existing->Result);
                 FEdGraphPinType ReturnPin;
                 PinType(Spec.ReturnType, ReturnPin);
-                if (!Spec.Existing->Result->CreateUserDefinedPin(K2::PN_ReturnValue, ReturnPin, EGPD_Input, false))
+                if (Spec.ReturnType != TEXT("void") && !Spec.Existing->Result->CreateUserDefinedPin(K2::PN_ReturnValue, ReturnPin, EGPD_Input, false))
                 {
                     Problem = FText::FromString(TEXT("Cannot create function return pin: ") + Spec.Name.ToString());
                     return false;
                 }
+                for (const auto& Output : Spec.Outputs)
+                    if (!Spec.Existing->Result->CreateUserDefinedPin(Output.Name,Output.Pin,EGPD_Input,false))
+                    {
+                        Problem = FText::FromString(TEXT("Cannot create function output pin: ") + Output.Name.ToString());
+                        return false;
+                    }
             }
             else if (Spec.Existing->Result)
             {
@@ -282,7 +424,7 @@ namespace BlueprintScript
                 FBlueprintEditorUtils::RemoveNode(&BP, Spec.Existing->Result, true);
                 Spec.Existing->Result = nullptr;
             }
-            Spec.Existing->Entry->MetaData.Category = FText::FromString(Spec.Category);
+            SetFunctionOptions(*Spec.Existing->Entry,Spec);
             return true;
         }
 
@@ -292,6 +434,44 @@ namespace BlueprintScript
             FJsonSerializer::Serialize(Rows, TJsonWriterFactory<>::Create(&Data));
             BP.GetOutermost()->GetMetaData().SetValue(&BP, Key, *Data);
         }
+    }
+
+    TSharedPtr<FJsonObject> DescribeFunctionSignature(const UFunction& Function)
+    {
+        auto Result = MakeShared<FJsonObject>();
+        TArray<TSharedPtr<FJsonValue>> Parameters;
+        FString ReturnType = TEXT("void");
+        auto Outputs = MakeShared<FJsonObject>();
+        for (TFieldIterator<FProperty> It(&Function); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+        {
+            FEdGraphPinType Pin;
+            FString Type;
+            if (!GetDefault<UEdGraphSchema_K2>()->ConvertPropertyToPinType(*It, Pin) || !Functions::TypeName(Pin, Type)) return nullptr;
+            if (It->HasAnyPropertyFlags(CPF_ReturnParm))
+            {
+                if (It->GetFName() != UEdGraphSchema_K2::PN_ReturnValue || ReturnType != TEXT("void")) return nullptr;
+                ReturnType = Type;
+                continue;
+            }
+            if (It->HasAnyPropertyFlags(CPF_OutParm) && !It->HasAnyPropertyFlags(CPF_ReferenceParm))
+            {
+                Outputs->SetStringField(It->GetName(),Type);
+                continue;
+            }
+            auto Parameter = MakeShared<FJsonObject>();
+            Parameter->SetStringField(TEXT("name"), It->GetName());
+            Parameter->SetStringField(TEXT("type"), Type);
+            Parameters.Add(MakeShared<FJsonValueObject>(Parameter));
+        }
+        Result->SetStringField(TEXT("returnType"), ReturnType);
+        Result->SetArrayField(TEXT("parameters"), MoveTemp(Parameters));
+        if (!Outputs->Values.IsEmpty())
+        {
+            auto Options = MakeShared<FJsonObject>();
+            Options->SetObjectField(TEXT("outputs"),Outputs);
+            Result->SetObjectField(TEXT("options"),Options);
+        }
+        return Result;
     }
 
     void AddFunctionState(const UBlueprint& BP, FJsonObject& Request)
@@ -420,7 +600,7 @@ namespace BlueprintScript
                 if (Spec.Existing->Name != Spec.Name && Utils::FindUniqueKismetName(&BP, Spec.Name.ToString()) != Spec.Name)
                     return Fail(TEXT("Function name conflict: ") + Spec.Name.ToString());
                 const bool bSignatureChanged = Spec.Existing->ReturnType != Spec.ReturnType ||
-                    Spec.Existing->Parameters.Num() != Spec.Parameters.Num();
+                    Spec.Existing->Parameters.Num() != Spec.Parameters.Num() || !SameOutputs(*Spec.Existing,Spec);
                 if (bSignatureChanged)
                 {
                     if (Spec.Existing->bMultipleResults)
@@ -444,8 +624,9 @@ namespace BlueprintScript
             }
             else
             {
-                if (Utils::FindUniqueKismetName(&BP, Spec.Name.ToString()) != Spec.Name)
-                    return Fail(TEXT("Function name conflict: ") + Spec.Name.ToString());
+                const FName Available = Utils::FindUniqueKismetName(&BP, Spec.Name.ToString());
+                if (Available != Spec.Name)
+                    return Fail(TEXT("Function name conflict: ") + Spec.Name.ToString() + TEXT(" (available: ") + Available.ToString() + TEXT(")"));
                 do { Spec.Id = FGuid::NewGuid(); }
                 while (ById.Contains(Spec.Id) || Ids.Contains(Spec.Id));
             }
@@ -459,8 +640,10 @@ namespace BlueprintScript
             if (!Spec.Existing) continue;
             Spec.Existing->Graph->Modify();
             if (Spec.Existing->Name != Spec.Name) Utils::RenameGraph(Spec.Existing->Graph, Spec.Name.ToString());
-            if (Spec.Existing->ReturnType != Spec.ReturnType || Spec.Existing->Parameters.Num() != Spec.Parameters.Num())
+            if (Spec.Existing->ReturnType != Spec.ReturnType || Spec.Existing->Parameters.Num() != Spec.Parameters.Num() || !SameOutputs(*Spec.Existing,Spec))
+            {
                 if (!SetPins(Spec, Problem, BP)) return false;
+            }
             else
             {
                 for (int32 Index = 0; Index < Spec.Parameters.Num(); ++Index)
@@ -474,9 +657,10 @@ namespace BlueprintScript
                         break;
                     }
                 }
-                Spec.Existing->Entry->MetaData.Category = FText::FromString(Spec.Category);
+                SetFunctionOptions(*Spec.Existing->Entry,Spec);
             }
             Spec.Existing->Graph->GraphGuid = Spec.Id;
+            if (!SetFunctionLocals(BP,*Spec.Existing->Entry,Spec,Problem)) return false;
         }
         for (FGuid Id : RemovedIds)
             Utils::RemoveGraph(&BP, ById.FindRef(Id)->Graph, EGraphRemoveFlags::MarkTransient);
@@ -498,6 +682,7 @@ namespace BlueprintScript
             Created.ReturnType = TEXT("void");
             Spec.Existing = &Created;
             if (!SetPins(Spec, Problem, BP)) return false;
+            if (!SetFunctionLocals(BP,*Spec.Existing->Entry,Spec,Problem)) return false;
             Spec.Existing = nullptr;
         }
 

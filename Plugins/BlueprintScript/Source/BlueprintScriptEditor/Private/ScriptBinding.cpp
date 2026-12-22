@@ -43,7 +43,7 @@ namespace BlueprintScript
 
     static bool IsProjectAsset(const UBlueprint& Blueprint)
     {
-        return Blueprint.IsAsset() && !Blueprint.HasAnyFlags(RF_Transient) &&
+        return IsSupportedBlueprint(Blueprint) && Blueprint.IsAsset() && !Blueprint.HasAnyFlags(RF_Transient) &&
             !Blueprint.GetOutermost()->HasAnyPackageFlags(PKG_PlayInEditor) &&
             Blueprint.GetOutermost()->GetName().StartsWith(TEXT("/Game/"));
     }
@@ -172,11 +172,7 @@ namespace BlueprintScript
             if (!FChar::IsAlnum(Ch) && Ch != TEXT('_')) Ch = TEXT('_');
         }
         FString Source;
-        if (IsActorScript(Blueprint))
-        {
-            if (!RebuildSource(Blueprint,Name,Source,Error)) return false;
-        }
-        else Source = FString::Printf(TEXT("export default class %s {\n}\n"), *Name);
+        if (!RebuildSource(Blueprint,Name,Source,Error)) return false;
         if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(File), true) ||
             !FFileHelper::SaveStringToFile(Source, *File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
                 &IFileManager::Get(), FILEWRITE_NoReplaceExisting))

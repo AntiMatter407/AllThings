@@ -3,6 +3,7 @@
 #include "ScriptValues.h"
 #include "ScriptFunctions.h"
 #include "ScriptGraphs.h"
+#include "StructuredGraphs.h"
 #include "Engine/Blueprint.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
@@ -61,7 +62,8 @@ namespace BlueprintScript
         }
         static bool Parse(UBlueprint* BP, const FString& Current, const FString& Desired, bool Load,
             TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh=false, bool KeepBlueprintGraphs=false,
-            const FString& CheckDraft=FString(), bool CheckLogicOnly=false)
+            const FString& CheckDraft=FString(), bool CheckLogicOnly=false, const FString& SyncedBody=FString(),
+            const UBlueprint* Context=nullptr, bool MembersOnly=false)
         {
             const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BlueprintScript"));
             if (!Plugin)
@@ -124,6 +126,9 @@ namespace BlueprintScript
                 Request->SetArrayField(TEXT("componentNames"),Members);
             }
             Request->SetStringField(TEXT("desired"),Desired);
+            if (MembersOnly) Request->SetBoolField(TEXT("membersOnly"),true);
+            else DescribeReadableGraphTypes(Context ? Context : BP, Current + TEXT("\n") + Desired + TEXT("\n") + SyncedBody, *Request);
+            if (!SyncedBody.IsEmpty()) Request->SetStringField(TEXT("syncedBody"),SyncedBody);
             if (!Load && BP && Current.Contains(TEXT("@BS.ClassSettings")) && !Desired.Contains(TEXT("@BS.ClassSettings")))
             {
                 const FString Stored = BP->GetOutermost()->GetMetaData().GetValue(BP,TEXT("BlueprintScript.SourceV1"));
@@ -133,6 +138,7 @@ namespace BlueprintScript
             if (!CheckDraft.IsEmpty())
                 Request->SetStringField(TEXT("checkDraft"),FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()/CheckDraft));
             Request->SetBoolField(TEXT("load"),Load);
+            if (BP) Request->SetBoolField(TEXT("portable"),true);
             if (KeepBlueprintGraphs) Request->SetBoolField(TEXT("keepBlueprintGraphs"),true);
             if (BP) Request->SetObjectField(TEXT("ids"),Names(*BP,false));
             else Request->SetBoolField(TEXT("declaration"),true);
@@ -186,14 +192,15 @@ namespace BlueprintScript
     }
 
     bool PlanSource(UBlueprint& BP, const FString& Current, const FString& Desired, bool Load,
-        TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh, bool KeepBlueprintGraphs,const FString& CheckDraft,bool CheckLogicOnly)
+        TSharedPtr<FJsonObject>& Result, FText& Problem, bool Fresh, bool KeepBlueprintGraphs,const FString& CheckDraft,bool CheckLogicOnly,
+        const FString& SyncedBody)
     {
-        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem,Fresh,KeepBlueprintGraphs,CheckDraft,CheckLogicOnly);
+        return Variables::Parse(&BP,Current,Desired,Load,Result,Problem,Fresh,KeepBlueprintGraphs,CheckDraft,CheckLogicOnly,SyncedBody);
     }
 
-    bool ReadBlueprintDeclaration(const FString& Source, TSharedPtr<FJsonObject>& Result, FText& Problem)
+    bool ReadBlueprintDeclaration(const FString& Source, TSharedPtr<FJsonObject>& Result, FText& Problem, const UBlueprint* Context, bool MembersOnly)
     {
-        return Variables::Parse(nullptr,FString(),Source,true,Result,Problem);
+        return Variables::Parse(nullptr,FString(),Source,true,Result,Problem,false,false,FString(),false,FString(),Context,MembersOnly);
     }
 
     bool ApplyScriptVariables(UBlueprint& BP, const TArray<TSharedPtr<FJsonValue>>& Rows,

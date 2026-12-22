@@ -137,12 +137,12 @@ static int32 ExportBlueprintScripts(const FString& Params)
         const FString Path = Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Package);
         auto* BP = LoadObject<UBlueprint>(nullptr,*Path);
         if (!Original.IsValid() || !BP || BP->GetPathName() != Path) return Fail(TEXT("Cannot load ") + Path);
-        if (Batch && (!IsActorScript(*BP) || (!Create && BoundPath(*BP).IsEmpty())))
+        if (Batch && (!IsSupportedBlueprint(*BP) || (!Create && BoundPath(*BP).IsEmpty())))
         {
             UE_LOG(LogTemp,Display,TEXT("BlueprintScript: SKIP %s"),*Package);
             continue;
         }
-        if (!IsActorScript(*BP) || !BP->GeneratedClass || DefaultPath(*BP).IsEmpty() ||
+        if (!IsSupportedBlueprint(*BP) || !BP->GeneratedClass || DefaultPath(*BP).IsEmpty() ||
             (BP->Status != BS_UpToDate && BP->Status != BS_UpToDateWithWarnings))
             return Fail(TEXT("Unsupported Blueprint, invalid path or compilation error: ") + Path);
         int32 Depth = 0;

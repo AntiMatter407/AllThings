@@ -1,4 +1,5 @@
 #include "ActorScript.h"
+#include "BlueprintScriptClass.h"
 #include "ScriptClass.h"
 #include "Misc/ScopeExit.h"
 #include "Kismet2/CompilerResultsLog.h"
@@ -40,9 +41,10 @@ namespace BlueprintScript
             !Property.HasAnyPropertyFlags(CPF_EditConst | CPF_Config | CPF_Transient | Disabled);
     }
 
-    bool IsActorScript(const UBlueprint& BP)
+    bool IsSupportedBlueprint(const UBlueprint& BP)
     {
-        return BP.ParentClass && BP.BlueprintType == BPTYPE_Normal;
+        return BP.GetClass() == UBlueprint::StaticClass() && BP.BlueprintType == BPTYPE_Normal &&
+            IsSupportedBlueprintClass(BP.ParentClass);
     }
 
     namespace ActorFields
@@ -414,6 +416,7 @@ namespace BlueprintScript
             UObject* Defaults = BP.GeneratedClass ? BP.GeneratedClass->GetDefaultObject() : nullptr;
             for (const auto& Var : BP.NewVariables)
             {
+                if (Var.VarType.PinCategory == UEdGraphSchema_K2::PC_MCDelegate) continue;
                 auto* Prop = Defaults ? BP.GeneratedClass->FindPropertyByName(Var.VarName) : nullptr;
                 FString Type, Value;
                 bool Complex=false;
@@ -529,7 +532,8 @@ namespace BlueprintScript
         if (Stored.IsEmpty())
         {
             Source = ActorSource(BP,Name);
-            if (Source.Contains(TEXT("@BS.Component(")) || Source.Contains(TEXT("@BS.RootComponent(")) ||
+            if (Source.Contains(TEXT("@BS.Property(")) || Source.Contains(TEXT("@BS.Function(")) ||
+                Source.Contains(TEXT("@BS.Component(")) || Source.Contains(TEXT("@BS.RootComponent(")) ||
                 Source.Contains(TEXT("overrides:")) || Source.Contains(TEXT("@BS.GraphData(")))
             {
                 TMap<int32,ActorFields::FFieldLine> Fields;
@@ -629,7 +633,7 @@ namespace BlueprintScript
             for (TObjectIterator<UBlueprint> It; It; ++It)
             {
                 if (*It==&BP || !It->GeneratedClass || !It->ParentClass ||
-                    !It->ParentClass->IsChildOf(BP.GeneratedClass) || !IsActorScript(**It)) continue;
+                    !It->ParentClass->IsChildOf(BP.GeneratedClass) || !IsSupportedBlueprint(**It)) continue;
                 int32 Depth=0;
                 for (UClass* C=It->ParentClass; C; C=C->GetSuperClass()) ++Depth;
                 Children.Add(FInheritedDefaults{*It,Depth,{}});
@@ -664,7 +668,7 @@ namespace BlueprintScript
         if (Declaration >= 0 && (Declaration == 0 || Body[Declaration-1] == '\n'))
             Body = Body.Left(Declaration) + New + Body.Mid(Declaration+Old.Len());
         const int32 Parent = Body.Find(TEXT("import BSParent from "),ESearchCase::CaseSensitive);
-        if (Parent >= 0 && IsActorScript(BP))
+        if (Parent >= 0 && IsSupportedBlueprint(BP))
         {
             TMap<int32,FFieldLine> Fields;
             const FString Generated = Describe(BP,FPaths::GetBaseFilename(Next),Fields);
@@ -680,12 +684,13 @@ namespace BlueprintScript
     void PreviewReflection(const UBlueprint& BP, FScriptDocument& Doc)
     {
         using namespace ActorFields;
-        if (!IsActorScript(BP) || !Doc.bLoaded || Doc.Dirty() || Doc.bConflict ||
+        if (!IsSupportedBlueprint(BP) || !Doc.bLoaded || Doc.Dirty() || Doc.bConflict ||
             (BP.Status != BS_UpToDate && BP.Status != BS_UpToDateWithWarnings)) return;
         const FString Name = FPaths::GetBaseFilename(Doc.Path);
         if (Doc.Text.TrimStartAndEnd().Equals(TEXT("export default class ") + Name + TEXT(" {\n}"), ESearchCase::CaseSensitive))
         {
-            Doc.Text = ActorSource(BP, Name);
+            FString Source;
+            if (RebuildSource(const_cast<UBlueprint&>(BP),Name,Source,Doc.Problem)) Doc.Text = MoveTemp(Source);
             return;
         }
     }
@@ -695,7 +700,7 @@ namespace BlueprintScript
     bool CheckScriptDraft(UBlueprint& BP, FScriptDocument& Doc)
     {
         Doc.Problem = FText::GetEmpty();
-        if (CompilePreview || !Doc.bLoaded || Doc.bConflict || Doc.Path != BoundPath(BP) || !IsActorScript(BP))
+        if (CompilePreview || !Doc.bLoaded || Doc.bConflict || Doc.Path != BoundPath(BP) || !IsSupportedBlueprint(BP))
         {
             Doc.Problem = Label(TEXT("请检查脚本绑定或磁盘冲突。"), TEXT("Check script binding or disk conflicts."));
             return false;
@@ -704,7 +709,7 @@ namespace BlueprintScript
         TSharedPtr<FJsonObject> Plan;
         TMap<int32, ActorFields::FFieldLine> Fields;
         if (!PlanSource(BP, ActorFields::Describe(BP, Name, Fields), Doc.Text, true, Plan, Doc.Problem,
-            false,false,Doc.Path)) return false;
+            false,false,Doc.Path,false,Doc.SyncedBody)) return false;
         if (BP.Status != BS_UpToDate && BP.Status != BS_UpToDateWithWarnings)
         {
             Doc.Problem = Label(TEXT("请先编译蓝图。"), TEXT("Compile the Blueprint first."));
@@ -746,7 +751,7 @@ namespace BlueprintScript
     bool SyncActor(UBlueprint& BP, FScriptDocument& Doc, EActorTransfer Direction, bool KeepBlueprintGraphs)
     {
         using namespace ActorFields;
-        if (!IsActorScript(BP) || !Doc.bLoaded || Doc.bConflict || Doc.Dirty() ||
+        if (!IsSupportedBlueprint(BP) || !Doc.bLoaded || Doc.bConflict || Doc.Dirty() ||
             (&BP != CompilePreview && Doc.Path != BoundPath(BP))) return false;
         if (BP.Status != BS_UpToDate && BP.Status != BS_UpToDateWithWarnings)
         {
@@ -768,9 +773,13 @@ namespace BlueprintScript
         const FString Trimmed = Doc.Text.TrimStartAndEnd();
         if (Trimmed.IsEmpty() || Trimmed == TEXT("export default class ") + Name + TEXT(" {\n}"))
         {
-            if (Direction == EActorTransfer::Load || !Write(ActorSource(BP, Name))) return false;
+            const FString Before = ActorSource(BP, Name);
             TMap<int32,FFieldLine> Initial;
-            Doc.SyncedBody = Describe(BP,Name,Initial);
+            const FString Baseline = Describe(BP,Name,Initial);
+            TSharedPtr<FJsonObject> Patch;
+            if (Direction == EActorTransfer::Load || !PlanSource(BP,Baseline,Before,false,Patch,Doc.Problem) ||
+                !Write(Patch->GetStringField(TEXT("source")))) return false;
+            Doc.SyncedBody = Baseline;
             return true;
         }
 
@@ -820,7 +829,9 @@ namespace BlueprintScript
         // offline imports. A preview has already checked the same in-memory input.
         const bool CheckLogic = &BP!=CompilePreview && !Pending;
         if (!PlanSource(BP,Current,InputSource,true,Plan,Doc.Problem,false,bKeepBlueprintGraphs,
-            CheckLogic ? Doc.Path : FString(),true)) return false;
+            CheckLogic ? Doc.Path : FString(),true,Current == Doc.SyncedBody ? FString() : Doc.SyncedBody)) return false;
+        if (&BP != CompilePreview && !Pending && Plan->GetBoolField(TEXT("nativeGraphChanges")) &&
+            Plan->GetBoolField(TEXT("functionChanges")) && !CheckScriptDraft(BP, Doc)) return false;
         if (Plan->HasField(TEXT("classEdit")))
         {
             if (&BP!=CompilePreview && !KeepBlueprintGraphs && !CheckScriptDraft(BP,Doc)) return false;

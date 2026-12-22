@@ -40,7 +40,7 @@ AllThings · UE 5.9 · 设计与验收标准
 | 本类新增 float 变量 Speed，初值为 0 | 保留 `@BS.Property()` 和 `Speed!: BS.float;` | 变量存在，初值为 0 |
 | 将 Speed 调为 200 | `Speed: BS.float = 200;` | 保存本类初值 200 |
 | 删除初始化式或在 Details 重置 | 恢复 `Speed!: BS.float;` | 保留变量，恢复类型默认值 |
-| 父类 Speed 为 100，子类改成 0 | `@BS.Override() override Speed: BS.float = 0;` | 0 与父类不同，必须保留 |
+| 父类 Speed 为 100，子类改成 0 | `override Speed: BS.float = 0;` | 0 与父类不同，必须保留 |
 | 删除子类的 Speed 覆盖项 | 子类不再出现 Speed | 恢复继承 100，之后跟随父类变化 |
 
 以下为旧语法迁移样例。新脚本按 2.1 编写。预置接口 BPI_Interactable 声明无参 Interact。
@@ -63,7 +63,6 @@ export default class BP_PhysicsBall_Script extends UE.Actor implements BPI_Inter
 
 	private interactions = 0;
 
-	@BS.Override(BS.Native(UE.Actor))
 	override ReceiveBeginPlay(): void { this.interactions = 0; }
 
 	@BS.Implement(BPI_Interactable)
@@ -105,7 +104,7 @@ export default class BP_PhysicsBall_Script extends UE.Actor implements BPI_Inter
 
 | 身份 | 变量与组件 | 函数与事件 | 继承与存储 |
 |---|---|---|---|
-| 继承的 C++ 或蓝图成员 | `@BS.Override()` | `@BS.Override()` | 沿 UE 继承链查找声明者，复用已有反射，只记录本层允许的覆盖 |
+| 继承的 C++ 或蓝图成员 | `override` | `override` | 沿 UE 继承链查找声明者，复用已有反射，只记录本层允许的覆盖 |
 | 本蓝图新增成员 | `@BS.Property()`、`@BS.RootComponent()`、`@BS.Component()` | `@BS.Function()`、`@BS.Event()` | 在本蓝图创建反射成员或组件节点，子蓝图按 UE 规则继承 |
 | 脚本自有成员 | `@BS.Field()` | `@BS.Method()` | 由 JS 实例与原型链管理，按 TS 规则继承，不进入本蓝图或子蓝图的反射系统 |
 
@@ -116,7 +115,6 @@ export default class BP_PhysicsBall_Script extends UE.Actor implements BPI_Inter
 ```ts
 @BS.Blueprint()
 export default class BP_Player_Script extends BSParent {
-	@BS.Override()
 	override Speed: BS.float = 0;
 
 	@BS.Property()
@@ -125,7 +123,6 @@ export default class BP_Player_Script extends BSParent {
 	@BS.Field()
 	protected ComboCount = 0;
 
-	@BS.Override()
 	override Mesh = {
 		RelativeLocation: { Z: -90 }
 	};
@@ -139,7 +136,6 @@ export default class BP_Player_Script extends BSParent {
 		FieldOfView: 80
 	};
 
-	@BS.Override()
 	override ReceiveBeginPlay(): void {
 		super.ReceiveBeginPlay();
 		this.ResetCombo();
@@ -161,10 +157,10 @@ export default class BP_Player_Script extends BSParent {
 #### 修饰符、转换和冲突
 
 1. **类型与权限**　采用 UE 熟悉的修饰符名称，静态白名单按成员类型校验。属性编辑范围在 `EditAnywhere`、`EditDefaultsOnly`、`EditInstanceOnly` 中至多选一。读写权限在 `BlueprintReadOnly`、`BlueprintReadWrite` 中至多选一。函数首批支持 `BlueprintCallable`、`BlueprintPure`。纯函数禁止副作用。分类用 `category`，展示名、提示和数值约束用 `meta`。仅写偏离插件映射默认值的选项。原生专用标记、网络复制等未支持能力给出行列诊断，不静默丢弃。
-2. **签名与执行**　TS 的 `override` 负责类型检查，`@BS.Override` 负责 UE 身份检查。普通 C++ 虚函数或仅有 BlueprintCallable 的函数不自动获得覆写权限。校验参数顺序、引用方向、返回类型和最终函数限制。父调用必须显式书写，分发到最近上游实现。接口实现与委托订阅分别验证，不能按同名替代。
+2. **签名与执行**　TS 的 override 负责类型检查，UE 反射负责身份检查。普通 C++ 虚函数或仅有 BlueprintCallable 的函数不自动获得覆写权限。校验参数顺序、引用方向、返回类型和最终函数限制。父调用必须显式书写，分发到最近上游实现。接口实现与委托订阅分别验证，不能按同名替代。
 3. **可视化**　成员来源与可视化独立。只有显式 Graph 且 description 非空才展开业务节点。普通注释、ToolTip、函数分类不触发展开。原型的 GraphEvent 迁移为 Event 加 Graph，旧 Graph 需补齐基础成员种类及描述。没有可用执行后端时拒绝导入方法体并保留原图，不能用空实现代替。
 4. **资产权威**　打开、运行、打包使用已保存蓝图。打开时不应用脚本，显式加载才把脚本应用到内存蓝图。保存只写 TS，编译仅检查当前草稿。运行时脚本后端如后续启用，只执行与已发布资产匹配的编译产物。蓝图导出按组件树、变量分类与声明顺序、函数与事件原顺序生成，保留手写代码。省略同值覆盖，保留新增声明和显式实现。
-5. **迁移**　读取旧 overrides、Defaults、ComponentDefaults 和带声明者的 Override。按反射身份合并组件表，继承覆盖转为平级 `@BS.Override()` 成员。新导出不再生成集中覆盖块。接口实现与委托绑定保留独立语义。先备份并预览，来源不明、同名遮蔽、重复覆盖、删除或换型冲突时停止写入。禁止从缺项推断删除未接管成员。
+5. **迁移**　读取旧 overrides、Defaults、ComponentDefaults 和带声明者的 Override。按反射身份合并组件表，继承覆盖转为平级 `override` 成员。新导出不再生成集中覆盖块。接口实现与委托绑定保留独立语义。先备份并预览，来源不明、同名遮蔽、重复覆盖、删除或换型冲突时停止写入。禁止从缺项推断删除未接管成员。
 
 验收覆盖 C++ → 父蓝图 → 子蓝图、父蓝图创建原生组件、父类同类型双组件、接口同名冲突、非可覆写函数、删除覆盖恢复继承、图与逻辑单次执行，以及连续三轮导出无额外差异。
 
@@ -263,7 +259,7 @@ P1 每个 GameInstance 只绑定一个类。Puerts 修改共享 UClass，两个�
 | 子脚本删除 Main 的 Capacity 覆盖 | 120 | 120 | 120 | 90 |
 | 父脚本也删除该覆盖 | 90 | 90 | 90 | 90 |
 
-首次同步时，子脚本在类内写 `@BS.Override() override Main = { Capacity: 0 };`。删除该成员后恢复父模板，其他组件不受影响。
+首次同步时，子脚本在类内写 `override Main = { Capacity: 0 };`。删除该成员后恢复父模板，其他组件不受影响。
 
 **传播与重建。** 同步基准分别保存上次的上游有效值和本层差异。上游变化时先用旧基准辨别本层修改，再把差异应用到新基准。禁止拿尚未刷新的子类旧值与新父值直接比较，否则会产生虚假覆盖。未覆盖字段自动跟随，已有覆盖继续保留。若覆盖恰好等于新默认值，按省略规则清除并提示以后将随父变化。父成员改名沿稳定身份迁移。删除、换型或换父导致覆盖失去目标时保留差异并报告，禁止按同名自动绑定或静默丢弃。
 
@@ -308,7 +304,7 @@ P1 每个 GameInstance 只绑定一个类。Puerts 修改共享 UClass，两个�
 | UE 中的图窗口 | TS 表的归属 |
 | --- | --- |
 | EventGraph 或其他已命名事件图 | 每个事件图窗口一张类级 `@BS.GraphData` 表。该窗口中的 BeginPlay、Tick、自定义事件、接口事件及共享节点都进入同一张表 |
-| 蓝图函数、父类函数覆写 | 每个函数图窗口一张表，放在对应 `@BS.Function()` 或 `@BS.Override()` 方法的声明旁 |
+| 蓝图函数、父类函数覆写 | 每个函数图窗口一张表，放在对应 `@BS.Function()` 或 `override` 方法的声明旁 |
 | 接口函数 | 每个采用函数图实现的接口方法一张表，放在对应 `@BS.Implement()` 或继承覆写声明旁。UE 以事件形式实现的接口方法归入其所属事件图 |
 | Construction Script | 一张独立的类级图表，名称为 `UserConstructionScript` |
 | 宏、折叠子图 | 每个实际图一张表，折叠子图记录所属图路径及引用节点，复用相同节点和引脚表示 |
@@ -446,7 +442,7 @@ P1 每个 GameInstance 只绑定一个类。Puerts 修改共享 UClass，两个�
 | --- | --- | --- |
 | 类身份、父类、接口 | 原生父类和接口可在离线创建时解析。绑定的父蓝图靠相对脚本路径；未绑定父蓝图导出会退回 `UE.<生成类名>`，但离线解析只接受原生类。已有资产改父类或接口时，规划器拒绝声明不一致。 | `extends` 和 `implements` 继续表达关系。需要覆盖未绑定父蓝图和同名类，用 UE 资产身份消歧。接口声明与接口函数图分别验证，改父或改接口须预检继承成员与使用处。 |
 | 类设置 | 类装饰器的结构选项目前只有旧版覆盖块。类说明、隐藏分类、抽象或弃用、构造脚本选项等不在规范描述。Actor 本身可编辑的默认属性走类默认对象。 | 类设置放类装饰器，默认属性仍走对应的成员覆盖。先做仅改说明和仅改一个构造选项的保存、重载和重建。 |
-| 本类变量与继承属性 | 标量、几种常用结构和单层容器已通过重建。软对象引用目前限于目标类型为 UObject 的属性；枚举、强对象和类引用、自定义结构尚未映射。变量的元数据只覆盖 `editable` 等有限选项。实测只重排两条变量声明，规划器未安排结构更新。 | 本类用 `@BS.Property()`，继承差异用 `@BS.Override()`。成员元数据跟随声明，分类排序由类设置承载。验证显式零值、删除覆盖恢复继承、变量分类与排序、类型准确且不丢引用。 |
+| 本类变量与继承属性 | 标量、几种常用结构和单层容器已通过重建。软对象引用目前限于目标类型为 UObject 的属性；枚举、强对象和类引用、自定义结构尚未映射。变量的元数据只覆盖 `editable` 等有限选项。实测只重排两条变量声明，规划器未安排结构更新。 | 本类用 `@BS.Property()`，继承差异用 `override`。成员元数据跟随声明，分类排序由类设置承载。验证显式零值、删除覆盖恢复继承、变量分类与排序、类型准确且不丢引用。 |
 | 组件和模板 | SCS 根、类型、挂接、Socket、支持的模板属性及父组件覆盖已接入。换型只复制共同可编辑属性；实例化子对象不迁移。模板能恢复的是已映射的值，同级排序、特殊模板与子对象尚未完成逐项验证。 | 组件表记录本层结构和配置，现有组件引用与模板配置分别校验。验证同级重排、组件继承编辑开关，以及存在无法迁移字段时的换型诊断。 |
 | 蓝图函数 | `@BS.Function()` 已映射名称、分类、有限标量输入和返回值。参数默认值、引用参数、局部变量、函数修饰符和图体均未进入规范描述。代码检查发现删除已接管函数时有引用检查，缺少改签名路径已有的非入口、返回节点检查。 | 方法声明承载签名，图数据承载局部变量、业务节点、引脚、连接和布局。先验证含节点的已接管函数不会随 TS 声明删除而丢失；重建必须核对图体和签名。 |
 | 原生覆写、继承事件、接口实现及分发器 | TS 编译可输出若干绑定描述。资产规划器探查中，`Event`、`Implement`、`Dispatcher` 在更新时没有对应修改，在创建时被拒绝；目标不存在的 `Override` 方法可通过这两条结构规划路径。样例已有手工建立的事件节点，缺少从 TS 重建它们的验证。 | 保持各自装饰器，按 UE 声明身份、权限、签名和图入口逐项核对。完整转换前，已有与缺失资产入口对不支持的声明给出一致诊断，并保留现有实现。P5 单独验收 UE 对 TS 函数体的分发。 |
@@ -512,10 +508,10 @@ Script 页工具栏增加“编译”，底部增加可折叠的“编译结果�
 
 | 顺序 | 资产 | 首轮范围与验收 |
 | --- | --- | --- |
-| 1 | Blackboard、Behavior Tree | 键类型、组合节点、Task、Decorator、Service。往返后比对执行顺序、黑板值及中断行为 |
-| 2 | StateTree | Schema、层级状态、条件、任务、转移和属性绑定。原生编译后回放相同事件，比对状态路径与绑定值 |
-| 3 | Widget Blueprint | 控件树、Slot、样式和事件。修改布局后回写，比较控件层级，点击只触发一次 TS 回调 |
-| 4 | Animation Blueprint | 骨架、基础姿势节点、状态机、过渡条件及属性访问。对比采样姿势和切换时刻，工作线程不直接进入 JS |
+| 1 | [Animation Blueprint](BlueprintScript-动画蓝图双向转换方案.md) | 骨架、基础姿势节点、状态机、过渡条件及属性访问。对比采样姿势和切换时刻，工作线程不直接进入 JS |
+| 2 | Blackboard、Behavior Tree | 键类型、组合节点、Task、Decorator、Service。往返后比对执行顺序、黑板值及中断行为 |
+| 3 | StateTree | Schema、层级状态、条件、任务、转移和属性绑定。原生编译后回放相同事件，比对状态路径与绑定值 |
+| 4 | Widget Blueprint | 控件树、Slot、样式和事件。修改布局后回写，比较控件层级，点击只触发一次 TS 回调 |
 | 5 | 其他蓝图和图资产 | 专项验证关卡绑定、宏库和函数库。Control Rig、材质、PCG、Niagara、MetaSound、EQS、Sequencer 按项目需求立项，分别准备原生样例和行为判据 |
 
 ## 8. 验收记录要求
