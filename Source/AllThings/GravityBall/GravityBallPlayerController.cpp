@@ -1,0 +1,268 @@
+#include "GravityBallPlayerController.h"
+
+#include "Camera/CameraActor.h"
+#include "DrawDebugHelpers.h"
+#include "Engine/LocalPlayer.h"
+#include "EnhancedInputComponent.h"
+#include "EnhancedInputSubsystems.h"
+#include "EnhancedPlayerInput.h"
+#include "GravityBallConstruction.h"
+#include "GravityBallGameMode.h"
+#include "InputAction.h"
+#include "InputMappingContext.h"
+#include "GravityBallWorkspaceWidget.h"
+
+AGravityBallPlayerController::AGravityBallPlayerController()
+{
+    WorkspaceClass = TSoftClassPtr<UGravityBallWorkspaceWidget>(
+        FSoftObjectPath(TEXT("/Game/GravityBall/UI/WBP_GravityBallWorkspace.WBP_GravityBallWorkspace_C")));
+}
+
+void AGravityBallPlayerController::BeginPlay()
+{
+    bAutoManageActiveCameraTarget = false;
+    Super::BeginPlay();
+    if (!IsLocalController())
+    {
+        return;
+    }
+
+    LabCamera = GetWorld()->SpawnActor<ACameraActor>();
+    if (LabCamera)
+    {
+        UpdateCamera();
+        SetViewTarget(LabCamera);
+    }
+    if (UClass* WidgetClass = WorkspaceClass.LoadSynchronous())
+    {
+        Workspace = CreateWidget<UGravityBallWorkspaceWidget>(this, WidgetClass);
+        if (Workspace)
+        {
+            Workspace->SetVisibility(ESlateVisibility::SelfHitTestInvisible);
+            Workspace->AddToViewport();
+        }
+    }
+    bShowMouseCursor = true;
+    FInputModeGameAndUI Mode;
+    Mode.SetHideCursorDuringCapture(false);
+    Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+    SetInputMode(Mode);
+}
+void AGravityBallPlayerController::EndPlay(const EEndPlayReason::Type Reason)
+{
+    if (auto* Input = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(GetLocalPlayer()); Input && WorkspaceInput)
+    {
+        Input->RemoveMappingContext(WorkspaceInput);
+    }
+    if (Workspace)
+    {
+        Workspace->RemoveFromParent();
+    }
+    Super::EndPlay(Reason);
+}
+
+void AGravityBallPlayerController::SetupInputComponent()
+{
+    Super::SetupInputComponent();
+    auto* Input = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(GetLocalPlayer());
+    auto* EnhancedComponent = Cast<UEnhancedInputComponent>(InputComponent);
+    if (!Input || !EnhancedComponent)
+    {
+        return;
+    }
+
+    if (!WorkspaceInput || !Select || !Zoom || !OrbitHeld || !MouseMotion || !HeightModifier)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("%s is missing the gravity ball workspace input assets."), *GetClass()->GetName());
+        return;
+    }
+
+    EnhancedComponent->BindAction(Select, ETriggerEvent::Started, this, &ThisClass::SelectOrBeginDrag);
+    EnhancedComponent->BindAction(Select, ETriggerEvent::Completed, this, &ThisClass::EndDrag);
+    EnhancedComponent->BindAction(Select, ETriggerEvent::Canceled, this, &ThisClass::EndDrag);
+    EnhancedComponent->BindAction(Zoom, ETriggerEvent::Triggered, this, &ThisClass::ZoomCamera);
+    Input->AddMappingContext(WorkspaceInput, 0);
+}
+
+AGravityBallGameMode* AGravityBallPlayerController::GetLab() const
+{
+    return GetWorld()->GetAuthGameMode<AGravityBallGameMode>();
+}
+
+UGravityBallConstruction* AGravityBallPlayerController::GetConstruction() const
+{
+    AGravityBallGameMode* Lab = GetLab();
+    return Lab ? Lab->GetConstruction() : nullptr;
+}
+
+const FGravityBallDesign* AGravityBallPlayerController::GetSelectedBall() const
+{
+    const UGravityBallConstruction* Construction = GetConstruction();
+    return Construction ? Construction->GetDesign().FindByPredicate(
+        [this](const FGravityBallDesign& Ball) { return Ball.Id == SelectedId; }) : nullptr;
+}
+
+void AGravityBallPlayerController::PlayerTick(float DeltaTime)
+{
+    Super::PlayerTick(DeltaTime);
+    const UGravityBallConstruction* Construction = GetConstruction();
+    if (!IsLocalController() || !Construction || !LabCamera)
+    {
+        return;
+    }
+
+    const UEnhancedPlayerInput* EnhancedInput = Cast<UEnhancedPlayerInput>(PlayerInput);
+    if (EnhancedInput && OrbitHeld && EnhancedInput->GetActionValue(OrbitHeld).Get<bool>())
+    {
+        const FVector2D Motion = EnhancedInput->GetActionValue(MouseMotion).Get<FVector2D>();
+        CameraRotation.Yaw += Motion.X * 0.25;
+        CameraRotation.Pitch = FMath::Clamp(CameraRotation.Pitch + Motion.Y * 0.25, -85.0, -10.0);
+        UpdateCamera();
+    }
+    if (!Construction->CanEditDesign())
+    {
+        bPlaceBall = false;
+        EndDrag();
+    }
+    if (bDragging)
+    {
+        UpdateDrag();
+    }
+    DrawWorkspace();
+}
+
+void AGravityBallPlayerController::UpdateCamera()
+{
+    if (LabCamera)
+    {
+        LabCamera->SetActorLocationAndRotation(-CameraRotation.Vector() * CameraDistance, CameraRotation);
+    }
+}
+
+void AGravityBallPlayerController::ZoomCamera(const FInputActionValue& Value)
+{
+    CameraDistance = FMath::Clamp(CameraDistance * FMath::Pow(0.85f, Value.Get<float>()), 150.0f, 15000.0f);
+    UpdateCamera();
+}
+
+void AGravityBallPlayerController::SelectOrBeginDrag()
+{
+    const UGravityBallConstruction* Construction = GetConstruction();
+    if (!Construction || !Construction->CanEditDesign())
+    {
+        return;
+    }
+
+    if (bPlaceBall)
+    {
+        FVector Origin, Direction;
+        if (DeprojectMousePositionToWorld(Origin, Direction) && !FMath::IsNearlyZero(Direction.Z))
+        {
+            const double Distance = -Origin.Z / Direction.Z;
+            if (Distance > 0.0)
+            {
+                UGravityBallConstruction* Editor = GetConstruction();
+                SelectedId = Editor->AddBall();
+                if (const FGravityBallDesign* Ball = GetSelectedBall())
+                {
+                    FGravityBallDesign Updated = *Ball;
+                    Updated.Position = (Origin + Distance * Direction) / 100.0;
+                    Updated.Position.Z = Updated.Radius;
+                    Editor->EditBall(Updated);
+                }
+                bPlaceBall = false;
+            }
+        }
+        return;
+    }
+
+    FHitResult Hit;
+    GetHitResultUnderCursorByChannel(UEngineTypes::ConvertToTraceType(ECC_Visibility), false, Hit);
+    SelectedId = Construction->FindBallByActor(Hit.GetActor());
+    const FGravityBallDesign* Ball = GetSelectedBall();
+    FVector RayOrigin, RayDirection;
+    float MouseX;
+    if (!Ball || !GetMousePosition(MouseX, DragMouseY) || !DeprojectMousePositionToWorld(RayOrigin, RayDirection)
+        || FMath::IsNearlyZero(RayDirection.Z))
+    {
+        return;
+    }
+
+    DragOrigin = Ball->Position * 100.0;
+    const double Distance = (DragOrigin.Z - RayOrigin.Z) / RayDirection.Z;
+    DragOffset = DragOrigin - (RayOrigin + Distance * RayDirection);
+    const UEnhancedPlayerInput* EnhancedInput = Cast<UEnhancedPlayerInput>(PlayerInput);
+    bDragHeight = EnhancedInput && HeightModifier && EnhancedInput->GetActionValue(HeightModifier).Get<bool>();
+    bDragging = true;
+}
+
+void AGravityBallPlayerController::EndDrag()
+{
+    bDragging = false;
+}
+
+void AGravityBallPlayerController::UpdateDrag()
+{
+    const FGravityBallDesign* Ball = GetSelectedBall();
+    if (!Ball)
+    {
+        EndDrag();
+        return;
+    }
+    FGravityBallDesign Updated = *Ball;
+    if (bDragHeight)
+    {
+        float MouseX, MouseY;
+        if (!GetMousePosition(MouseX, MouseY))
+        {
+            return;
+        }
+        Updated.Position.Z = (DragOrigin.Z + (DragMouseY - MouseY) * CameraDistance / 600.0) / 100.0;
+    }
+    else
+    {
+        FVector Origin, Direction;
+        if (!DeprojectMousePositionToWorld(Origin, Direction) || FMath::IsNearlyZero(Direction.Z))
+        {
+            return;
+        }
+        const double Distance = (DragOrigin.Z - Origin.Z) / Direction.Z;
+        if (Distance <= 0.0)
+        {
+            return;
+        }
+        Updated.Position = (Origin + Distance * Direction + DragOffset) / 100.0;
+    }
+    GetConstruction()->EditBall(Updated);
+}
+
+void AGravityBallPlayerController::DrawWorkspace() const
+{
+    UWorld* World = GetWorld();
+    constexpr double GridSize = 1000.0;
+    for (int32 Index = -10; Index <= 10; ++Index)
+    {
+        const double Line = Index * 100.0;
+        DrawDebugLine(World, FVector(-GridSize, Line, 0), FVector(GridSize, Line, 0),
+            Index == 0 ? FColor(170, 68, 83) : FColor(41, 53, 72));
+        DrawDebugLine(World, FVector(Line, -GridSize, 0), FVector(Line, GridSize, 0),
+            Index == 0 ? FColor(53, 140, 114) : FColor(41, 53, 72));
+    }
+    DrawDebugLine(World, FVector::ZeroVector, FVector(0, 0, 400), FColor(75, 125, 255));
+
+    for (const FGravityBallDesign& Ball : GetConstruction()->GetDesign())
+    {
+        const FVector Position = Ball.Position * 100.0;
+        const bool bSelected = Ball.Id == SelectedId;
+        if (!Ball.Velocity.IsNearlyZero())
+        {
+            DrawDebugDirectionalArrow(World, Position, Position + Ball.Velocity * 100.0, 20.0f,
+                FColor(94, 216, 245), false, -1.0f, 0, 2.0f);
+        }
+        if (bSelected)
+        {
+            DrawDebugSphere(World, Position, Ball.Radius * 101.0, 20, FColor(94, 216, 245));
+            DrawDebugLine(World, Position, FVector(Position.X, Position.Y, 0.0), FColor(94, 216, 245));
+        }
+    }
+}

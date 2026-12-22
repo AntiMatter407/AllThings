@@ -7,7 +7,7 @@ public class AllThingsEditor : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PrivateDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "UnrealEd", "AllThings",
             "BlueprintScriptEditor", "BlueprintScriptRuntime", "Kismet", "KismetCompiler", "BlueprintGraph",
-            "Slate", "SlateCore", "AssetRegistry", "DeveloperSettings", "InputCore", "Json", "JsonUtilities",
-            "UMG", "RenderCore", "Projects" });
+            "Slate", "SlateCore", "AssetRegistry", "DeveloperSettings", "EnhancedInput", "InputCore", "Json", "JsonUtilities",
+            "UMG", "RenderCore", "Projects", "GameplayStateTreeModule", "PropertyBindingUtils", "StateTreeEditorModule", "StateTreeModule" });
     }
 }
