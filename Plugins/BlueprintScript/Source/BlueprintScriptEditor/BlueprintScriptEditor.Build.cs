@@ -8,7 +8,7 @@ public class BlueprintScriptEditor : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[]
         {
             "Core", "CoreUObject", "Engine", "Slate", "SlateCore",
-            "UnrealEd", "Kismet", "KismetCompiler", "BlueprintGraph", "BlueprintScriptRuntime",
+            "UnrealEd", "Kismet", "KismetCompiler", "BlueprintGraph", "AnimGraph", "BlueprintScriptRuntime",
             "AssetRegistry", "DeveloperSettings", "InputCore", "Json", "JsonUtilities", "UMG", "RenderCore", "Projects"
         });
     }
