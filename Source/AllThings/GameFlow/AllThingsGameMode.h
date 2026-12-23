@@ -22,7 +22,8 @@ enum class EAllThingsSimulationEnd : uint8
     None,
     GoalReached,
     TimeLimit,
-    Failed
+    Failed,
+    Stopped
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FAllThingsPhaseChanged, EAllThingsPhase, Phase);
@@ -56,11 +57,13 @@ public:
     FAllThingsPhaseChanged OnPhaseChanged;
 
 protected:
+    bool SetSimulationClockPaused(bool bPaused);
     virtual bool PrepareSimulation() { return true; }
     virtual void OnPhaseEntered(EAllThingsPhase NewPhase) {}
 
 private:
     friend struct FAllThingsGameFlowTask;
+    friend class FGravityBallConstructionTest;
 
     void EnterPhase(EAllThingsPhase NewPhase);
     void HandleSimulationTimeout();

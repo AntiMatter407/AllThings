@@ -6,10 +6,11 @@
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "EnhancedPlayerInput.h"
-#include "GravityBallConstruction.h"
-#include "GravityBallGameMode.h"
+#include "AllThings/GravityBall/GravityBallConstruction.h"
+#include "AllThings/GravityBall/GravityBallGameMode.h"
 #include "InputAction.h"
 #include "InputMappingContext.h"
+#include "InputTriggers.h"
 #include "GravityBallWorkspaceWidget.h"
 
 AGravityBallPlayerController::AGravityBallPlayerController()
@@ -22,7 +23,7 @@ void AGravityBallPlayerController::BeginPlay()
 {
     bAutoManageActiveCameraTarget = false;
     Super::BeginPlay();
-    if (!IsLocalController())
+    if (!GetLocalPlayer())
     {
         return;
     }
@@ -53,6 +54,10 @@ void AGravityBallPlayerController::EndPlay(const EEndPlayReason::Type Reason)
     if (auto* Input = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(GetLocalPlayer()); Input && WorkspaceInput)
     {
         Input->RemoveMappingContext(WorkspaceInput);
+        if (HistoryInput)
+        {
+            Input->RemoveMappingContext(HistoryInput);
+        }
     }
     if (Workspace)
     {
@@ -82,6 +87,24 @@ void AGravityBallPlayerController::SetupInputComponent()
     EnhancedComponent->BindAction(Select, ETriggerEvent::Canceled, this, &ThisClass::EndDrag);
     EnhancedComponent->BindAction(Zoom, ETriggerEvent::Triggered, this, &ThisClass::ZoomCamera);
     Input->AddMappingContext(WorkspaceInput, 0);
+
+    HistoryInput = NewObject<UInputMappingContext>(this);
+    auto* Control = NewObject<UInputAction>(HistoryInput);
+    HistoryInput->MapKey(Control, EKeys::LeftControl);
+    HistoryInput->MapKey(Control, EKeys::RightControl);
+    const auto BindShortcut = [&](FKey Key, void (ThisClass::*Callback)())
+    {
+        auto* Action = NewObject<UInputAction>(HistoryInput);
+        auto* Chord = NewObject<UInputTriggerChordAction>(Action);
+        Chord->ChordAction = Control;
+        Action->Triggers.Add(Chord);
+        Action->Triggers.Add(NewObject<UInputTriggerPressed>(Action));
+        HistoryInput->MapKey(Action, Key);
+        EnhancedComponent->BindAction(Action, ETriggerEvent::Triggered, this, Callback);
+    };
+    BindShortcut(EKeys::Z, &ThisClass::UndoShortcut);
+    BindShortcut(EKeys::Y, &ThisClass::RedoShortcut);
+    Input->AddMappingContext(HistoryInput, 1);
 }
 
 AGravityBallGameMode* AGravityBallPlayerController::GetLab() const
@@ -162,7 +185,8 @@ void AGravityBallPlayerController::SelectOrBeginDrag()
             if (Distance > 0.0)
             {
                 UGravityBallConstruction* Editor = GetConstruction();
-                SelectedId = Editor->AddBall();
+                auto Before = Editor->GetDesign();
+                SelectBall(Editor->AddBall());
                 if (const FGravityBallDesign* Ball = GetSelectedBall())
                 {
                     FGravityBallDesign Updated = *Ball;
@@ -171,6 +195,7 @@ void AGravityBallPlayerController::SelectOrBeginDrag()
                     Editor->EditBall(Updated);
                 }
                 bPlaceBall = false;
+                RecordEdit(MoveTemp(Before));
             }
         }
         return;
@@ -178,7 +203,7 @@ void AGravityBallPlayerController::SelectOrBeginDrag()
 
     FHitResult Hit;
     GetHitResultUnderCursorByChannel(UEngineTypes::ConvertToTraceType(ECC_Visibility), false, Hit);
-    SelectedId = Construction->FindBallByActor(Hit.GetActor());
+    SelectBall(Construction->FindBallByActor(Hit.GetActor()));
     const FGravityBallDesign* Ball = GetSelectedBall();
     FVector RayOrigin, RayDirection;
     float MouseX;
@@ -193,12 +218,90 @@ void AGravityBallPlayerController::SelectOrBeginDrag()
     DragOffset = DragOrigin - (RayOrigin + Distance * RayDirection);
     const UEnhancedPlayerInput* EnhancedInput = Cast<UEnhancedPlayerInput>(PlayerInput);
     bDragHeight = EnhancedInput && HeightModifier && EnhancedInput->GetActionValue(HeightModifier).Get<bool>();
+    DragStartDesign = Construction->GetDesign();
     bDragging = true;
+}
+
+void AGravityBallPlayerController::SelectBall(FGuid Id)
+{
+    EndDrag();
+    bPlaceBall = false;
+    SelectedId = Id;
 }
 
 void AGravityBallPlayerController::EndDrag()
 {
+    if (bDragging)
+    {
+        RecordEdit(MoveTemp(DragStartDesign));
+    }
     bDragging = false;
+}
+
+void AGravityBallPlayerController::RecordEdit(TArray<FGravityBallDesign> Before)
+{
+    if (const auto* Construction = GetConstruction(); Construction && Before != Construction->GetDesign())
+    {
+        constexpr int32 HistoryLimit = 100;
+        if (UndoHistory.Num() == HistoryLimit)
+        {
+            UndoHistory.RemoveAt(0);
+        }
+        UndoHistory.Add(MoveTemp(Before));
+        RedoHistory.Reset();
+    }
+}
+
+bool AGravityBallPlayerController::CanUndo() const
+{
+    const auto* Construction = GetConstruction();
+    return Construction && Construction->CanEditDesign() && !bDragging && !UndoHistory.IsEmpty();
+}
+
+bool AGravityBallPlayerController::CanRedo() const
+{
+    const auto* Construction = GetConstruction();
+    return Construction && Construction->CanEditDesign() && !bDragging && !RedoHistory.IsEmpty();
+}
+
+void AGravityBallPlayerController::Undo()
+{
+    if (CanUndo())
+    {
+        ApplyHistory(UndoHistory, RedoHistory);
+    }
+}
+
+void AGravityBallPlayerController::Redo()
+{
+    if (CanRedo())
+    {
+        ApplyHistory(RedoHistory, UndoHistory);
+    }
+}
+
+void AGravityBallPlayerController::ApplyHistory(TArray<TArray<FGravityBallDesign>>& From, TArray<TArray<FGravityBallDesign>>& To)
+{
+    auto* Construction = GetConstruction();
+    To.Add(Construction->GetDesign());
+    Construction->RestoreDesign(From.Pop(EAllowShrinking::No));
+    SelectBall(GetSelectedBall() ? SelectedId : FGuid());
+}
+
+void AGravityBallPlayerController::UndoShortcut()
+{
+    if (!Workspace || !Workspace->HasParameterFocus())
+    {
+        Undo();
+    }
+}
+
+void AGravityBallPlayerController::RedoShortcut()
+{
+    if (!Workspace || !Workspace->HasParameterFocus())
+    {
+        Redo();
+    }
 }
 
 void AGravityBallPlayerController::UpdateDrag()
@@ -233,7 +336,10 @@ void AGravityBallPlayerController::UpdateDrag()
         }
         Updated.Position = (Origin + Distance * Direction + DragOffset) / 100.0;
     }
-    GetConstruction()->EditBall(Updated);
+    if (!Updated.Position.Equals(Ball->Position, UE_DOUBLE_SMALL_NUMBER))
+    {
+        GetConstruction()->EditBall(Updated);
+    }
 }
 
 void AGravityBallPlayerController::DrawWorkspace() const
@@ -250,6 +356,10 @@ void AGravityBallPlayerController::DrawWorkspace() const
     }
     DrawDebugLine(World, FVector::ZeroVector, FVector(0, 0, 400), FColor(75, 125, 255));
 
+    if (GetLab()->GetPhase() != EAllThingsPhase::Construction)
+    {
+        return;
+    }
     for (const FGravityBallDesign& Ball : GetConstruction()->GetDesign())
     {
         const FVector Position = Ball.Position * 100.0;

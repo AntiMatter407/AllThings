@@ -30,11 +30,31 @@ class ALLTHINGS_API UGravityBallWorkspaceWidget : public UUserWidget
 {
     GENERATED_BODY()
 
+public:
+    bool HasParameterFocus() const;
+
 protected:
     virtual void NativeConstruct() override;
     virtual void NativeTick(const FGeometry& Geometry, float DeltaTime) override;
 
 private:
+    UFUNCTION()
+    void OnPauseClicked();
+
+    UPROPERTY(Transient)
+    TObjectPtr<UButton> PauseButton;
+
+    UFUNCTION()
+    void OnUndoClicked();
+
+    UFUNCTION()
+    void OnRedoClicked();
+
+    UPROPERTY(Transient)
+    TObjectPtr<UButton> UndoButton;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UButton> RedoButton;
     UFUNCTION()
     void OnPlaceClicked();
 

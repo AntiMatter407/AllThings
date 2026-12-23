@@ -4,6 +4,7 @@
 #include "GravityBallGameMode.generated.h"
 
 class UGravityBallConstruction;
+class USimulationSession;
 
 UCLASS()
 class ALLTHINGS_API AGravityBallGameMode : public AAllThingsGameMode
@@ -13,6 +14,9 @@ class ALLTHINGS_API AGravityBallGameMode : public AAllThingsGameMode
 public:
     AGravityBallGameMode();
     UGravityBallConstruction* GetConstruction() const { return Construction; }
+    USimulationSession* GetSimulationSession() const { return SimulationSession; }
+    bool ToggleSimulationPause();
+    bool StopSimulation();
 
 protected:
     virtual bool PrepareSimulation() override;
@@ -21,4 +25,7 @@ protected:
 private:
     UPROPERTY(VisibleAnywhere, Category = "Gravity Ball")
     TObjectPtr<UGravityBallConstruction> Construction;
+
+    UPROPERTY(VisibleAnywhere, Category = "Gravity Ball")
+    TObjectPtr<USimulationSession> SimulationSession;
 };

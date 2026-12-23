@@ -16,6 +16,8 @@ struct FGravityBallDesign
     double Radius = 0.5;
     double Mass = 1.0;
     FVector Velocity = FVector::ZeroVector;
+
+    bool operator==(const FGravityBallDesign& Other) const = default;
 };
 
 UCLASS()
@@ -29,9 +31,12 @@ public:
     const TArray<FGravityBallDesign>& GetSubmittedDesign() const { return SubmittedDesign; }
     const FText& GetValidationMessage() const { return ValidationMessage; }
     bool CanEditDesign() const { return !bDesignLocked; }
+    UStaticMesh* GetSphereMesh() const { return SphereMesh; }
+    void SetPreviewsVisible(bool bVisible);
     FGuid AddBall();
     bool RemoveBall(FGuid Id);
     bool EditBall(const FGravityBallDesign& Ball);
+    void RestoreDesign(const TArray<FGravityBallDesign>& Snapshot);
     FGuid FindBallByActor(const AActor* Actor) const;
 
     bool Submit();

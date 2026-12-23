@@ -84,3 +84,21 @@ void AAllThingsGameMode::HandleSimulationTimeout()
 {
     ReportSimulationEnd(EAllThingsSimulationEnd::TimeLimit);
 }
+
+bool AAllThingsGameMode::SetSimulationClockPaused(bool bPaused)
+{
+    if (Phase != EAllThingsPhase::Simulation || bTransitionRequested
+        || !GetWorldTimerManager().TimerExists(SimulationTimer))
+    {
+        return false;
+    }
+    if (bPaused)
+    {
+        GetWorldTimerManager().PauseTimer(SimulationTimer);
+    }
+    else
+    {
+        GetWorldTimerManager().UnPauseTimer(SimulationTimer);
+    }
+    return true;
+}

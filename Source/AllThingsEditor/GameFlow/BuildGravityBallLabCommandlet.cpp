@@ -1,7 +1,7 @@
 #include "BuildGravityBallLabCommandlet.h"
 
 #include "AllThings/GravityBall/GravityBallGameMode.h"
-#include "AllThings/GravityBall/GravityBallPlayerController.h"
+#include "AllThings/BuildWorkspace/GravityBallPlayerController.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Engine/Blueprint.h"

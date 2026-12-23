@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GameFramework/PlayerController.h"
+#include "AllThings/GravityBall/GravityBallConstruction.h"
 #include "GravityBallPlayerController.generated.h"
 
 class ACameraActor;
@@ -48,10 +49,20 @@ protected:
     virtual void PlayerTick(float DeltaTime) override;
 
 private:
+    friend class FGravityBallConstructionTest;
     friend class UGravityBallWorkspaceWidget;
     friend class UGravityBallObjectButton;
     void SelectOrBeginDrag();
+    void SelectBall(FGuid Id);
     void EndDrag();
+    void RecordEdit(TArray<FGravityBallDesign> Before);
+    bool CanUndo() const;
+    bool CanRedo() const;
+    void Undo();
+    void Redo();
+    void ApplyHistory(TArray<TArray<FGravityBallDesign>>& From, TArray<TArray<FGravityBallDesign>>& To);
+    void UndoShortcut();
+    void RedoShortcut();
     void ZoomCamera(const FInputActionValue& Value);
     void UpdateCamera();
     void UpdateDrag();
@@ -65,6 +76,13 @@ private:
 
     UPROPERTY(Transient)
     TObjectPtr<UGravityBallWorkspaceWidget> Workspace;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UInputMappingContext> HistoryInput;
+
+    TArray<TArray<FGravityBallDesign>> UndoHistory;
+    TArray<TArray<FGravityBallDesign>> RedoHistory;
+    TArray<FGravityBallDesign> DragStartDesign;
 
     bool bPlaceBall = false;
     FGuid SelectedId;

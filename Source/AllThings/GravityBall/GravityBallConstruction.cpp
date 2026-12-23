@@ -68,6 +68,28 @@ bool UGravityBallConstruction::EditBall(const FGravityBallDesign& Ball)
     return true;
 }
 
+void UGravityBallConstruction::RestoreDesign(const TArray<FGravityBallDesign>& Snapshot)
+{
+    check(CanEditDesign());
+    for (auto It = Previews.CreateIterator(); It; ++It)
+    {
+        if (!Snapshot.ContainsByPredicate([Id = It.Key()](const FGravityBallDesign& Ball) { return Ball.Id == Id; }))
+        {
+            if (IsValid(It.Value()))
+            {
+                It.Value()->Destroy();
+            }
+            It.RemoveCurrent();
+        }
+    }
+    Design = Snapshot;
+    for (const FGravityBallDesign& Ball : Design)
+    {
+        UpdatePreview(Ball);
+    }
+    ValidationMessage = FText::GetEmpty();
+}
+
 FGuid UGravityBallConstruction::FindBallByActor(const AActor* Actor) const
 {
     for (const auto& Pair : Previews)
@@ -125,6 +147,18 @@ void UGravityBallConstruction::OpenDesign()
 
     AddBall();
     AddBall();
+}
+
+void UGravityBallConstruction::SetPreviewsVisible(bool bVisible)
+{
+    for (const auto& Pair : Previews)
+    {
+        if (IsValid(Pair.Value))
+        {
+            Pair.Value->SetActorHiddenInGame(!bVisible);
+            Pair.Value->SetActorEnableCollision(bVisible);
+        }
+    }
 }
 
 void UGravityBallConstruction::UpdatePreview(const FGravityBallDesign& Ball)

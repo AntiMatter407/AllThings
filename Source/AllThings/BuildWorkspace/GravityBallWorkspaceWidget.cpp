@@ -1,12 +1,13 @@
 #include "GravityBallWorkspaceWidget.h"
+#include "AllThings/SimulationSession/SimulationSession.h"
 
 #include "Blueprint/WidgetTree.h"
 #include "Components/EditableTextBox.h"
 #include "Components/ScrollBox.h"
 #include "Components/ScrollBoxSlot.h"
 #include "Components/TextBlock.h"
-#include "GravityBallConstruction.h"
-#include "GravityBallGameMode.h"
+#include "AllThings/GravityBall/GravityBallConstruction.h"
+#include "AllThings/GravityBall/GravityBallGameMode.h"
 #include "GravityBallPlayerController.h"
 #include "Misc/DefaultValueHelper.h"
 #include "Styling/CoreStyle.h"
@@ -24,14 +25,19 @@ void UGravityBallObjectButton::SelectObject()
 {
     if (AGravityBallPlayerController* Owner = Controller.Get())
     {
-        Owner->SelectedId = Id;
-        Owner->bPlaceBall = false;
+        Owner->SelectBall(Id);
     }
 }
 
 void UGravityBallWorkspaceWidget::NativeConstruct()
 {
     Super::NativeConstruct();
+    PauseButton = CastChecked<UButton>(GetWidgetFromName(TEXT("Pause")));
+    PauseButton->OnClicked.AddUniqueDynamic(this, &ThisClass::OnPauseClicked);
+    UndoButton = CastChecked<UButton>(GetWidgetFromName(TEXT("Undo")));
+    RedoButton = CastChecked<UButton>(GetWidgetFromName(TEXT("Redo")));
+    UndoButton->OnClicked.AddUniqueDynamic(this, &ThisClass::OnUndoClicked);
+    RedoButton->OnClicked.AddUniqueDynamic(this, &ThisClass::OnRedoClicked);
     PlaceBall->OnClicked.AddUniqueDynamic(this, &ThisClass::OnPlaceClicked);
     Run->OnClicked.AddUniqueDynamic(this, &ThisClass::OnRunClicked);
     PositionX->OnTextCommitted.AddUniqueDynamic(this, &ThisClass::CommitPositionX);
@@ -44,11 +50,51 @@ void UGravityBallWorkspaceWidget::NativeConstruct()
     Mass->OnTextCommitted.AddUniqueDynamic(this, &ThisClass::CommitMass);
 }
 
+bool UGravityBallWorkspaceWidget::HasParameterFocus() const
+{
+    const UEditableTextBox* Fields[] = { PositionX, PositionY, PositionZ, VelocityX, VelocityY, VelocityZ, Radius, Mass };
+    for (const UEditableTextBox* Field : Fields)
+    {
+        if (Field->HasKeyboardFocus() || Field->HasFocusedDescendants())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void UGravityBallWorkspaceWidget::OnUndoClicked()
+{
+    if (auto* Controller = GetOwningPlayer<AGravityBallPlayerController>())
+    {
+        Controller->Undo();
+    }
+}
+
+void UGravityBallWorkspaceWidget::OnRedoClicked()
+{
+    if (auto* Controller = GetOwningPlayer<AGravityBallPlayerController>())
+    {
+        Controller->Redo();
+    }
+}
+
 void UGravityBallWorkspaceWidget::OnPlaceClicked()
 {
     if (auto* Controller = GetOwningPlayer<AGravityBallPlayerController>())
     {
         Controller->bPlaceBall = !Controller->bPlaceBall;
+    }
+}
+
+void UGravityBallWorkspaceWidget::OnPauseClicked()
+{
+    if (auto* Controller = GetOwningPlayer<AGravityBallPlayerController>())
+    {
+        if (auto* Lab = Controller->GetLab())
+        {
+            Lab->ToggleSimulationPause();
+        }
     }
 }
 
@@ -61,6 +107,10 @@ void UGravityBallWorkspaceWidget::OnRunClicked()
             if (Lab->GetPhase() == EAllThingsPhase::Settlement)
             {
                 Lab->RequestRetry();
+            }
+            else if (Lab->GetPhase() == EAllThingsPhase::Simulation)
+            {
+                Lab->StopSimulation();
             }
             else if (FieldError.IsEmpty())
             {
@@ -82,7 +132,7 @@ void UGravityBallWorkspaceWidget::RefreshObjects(AGravityBallPlayerController& C
     {
         if (!Ids.Contains(Controller.SelectedId) && !Ids.IsEmpty())
         {
-            Controller.SelectedId = Ids[0];
+            Controller.SelectBall(Ids[0]);
         }
         DisplayedObjects = MoveTemp(Ids);
         SceneObjects->ClearChildren();
@@ -126,13 +176,23 @@ void UGravityBallWorkspaceWidget::NativeTick(const FGeometry& Geometry, float De
     }
 
     RefreshObjects(*Controller);
+    UndoButton->SetIsEnabled(Controller->CanUndo());
+    RedoButton->SetIsEnabled(Controller->CanRedo());
     const bool bCanEdit = Lab->GetConstruction()->CanEditDesign();
     const bool bSettlement = Lab->GetPhase() == EAllThingsPhase::Settlement;
+    const bool bSimulating = Lab->GetPhase() == EAllThingsPhase::Simulation;
+    PauseButton->SetIsEnabled(bSimulating && Lab->GetSimulationSession()->IsActive());
+    if (auto* PauseLabel = Cast<UTextBlock>(PauseButton->GetContent()))
+    {
+        PauseLabel->SetText(bSimulating && Lab->GetSimulationSession()->IsPaused()
+            ? LOCTEXT("Continue", "继续") : LOCTEXT("Pause", "暂停"));
+    }
     PlaceBall->SetIsEnabled(bCanEdit);
-    Run->SetIsEnabled(bCanEdit || bSettlement);
+    Run->SetIsEnabled(bCanEdit || bSettlement || bSimulating);
     PhaseLabel->SetText(bSettlement ? LOCTEXT("Settlement", "结算")
         : Lab->GetPhase() == EAllThingsPhase::Simulation ? LOCTEXT("Simulation", "模拟") : LOCTEXT("Construction", "构建"));
-    RunLabel->SetText(bSettlement ? LOCTEXT("Retry", "返回构建") : LOCTEXT("Run", "开始模拟"));
+    RunLabel->SetText(bSettlement ? LOCTEXT("Retry", "返回构建")
+        : bSimulating ? LOCTEXT("Stop", "停止") : LOCTEXT("Run", "开始模拟"));
     const FText Validation = Lab->GetConstruction()->GetValidationMessage();
     Status->SetText(!FieldError.IsEmpty() ? FieldError : !Validation.IsEmpty() ? Validation
         : Controller->bPlaceBall ? LOCTEXT("Placing", "在视口内点击放置球体") : FText::GetEmpty());
@@ -178,7 +238,16 @@ void UGravityBallWorkspaceWidget::CommitField(int32 Field, const FText& Text, ET
     else Updated.Mass = Value;
 
     UGravityBallConstruction* Construction = Controller->GetConstruction();
-    FieldError = Construction->EditBall(Updated) ? FText::GetEmpty() : Construction->GetValidationMessage();
+    auto Before = Construction->GetDesign();
+    if (Construction->EditBall(Updated))
+    {
+        Controller->RecordEdit(MoveTemp(Before));
+        FieldError = FText::GetEmpty();
+    }
+    else
+    {
+        FieldError = Construction->GetValidationMessage();
+    }
 }
 
 void UGravityBallWorkspaceWidget::CommitPositionX(const FText& Text, ETextCommit::Type Method)
