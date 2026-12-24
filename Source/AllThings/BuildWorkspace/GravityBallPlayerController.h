@@ -62,6 +62,8 @@ private:
     void Redo();
     void ApplyHistory(TArray<TArray<FGravityBallDesign>>& From, TArray<TArray<FGravityBallDesign>>& To);
     void UndoShortcut();
+    void DeleteSelection();
+    void FocusSelection();
     void RedoShortcut();
     void ZoomCamera(const FInputActionValue& Value);
     void UpdateCamera();
@@ -88,6 +90,7 @@ private:
     FGuid SelectedId;
     FRotator CameraRotation = FRotator(-28.0, -115.0, 0.0);
     float CameraDistance = 950.0f;
+    FVector CameraPivot = FVector::ZeroVector;
     FVector DragOrigin = FVector::ZeroVector;
     FVector DragOffset = FVector::ZeroVector;
     float DragMouseY = 0.0f;

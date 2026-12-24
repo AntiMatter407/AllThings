@@ -92,18 +92,23 @@ void AGravityBallPlayerController::SetupInputComponent()
     auto* Control = NewObject<UInputAction>(HistoryInput);
     HistoryInput->MapKey(Control, EKeys::LeftControl);
     HistoryInput->MapKey(Control, EKeys::RightControl);
-    const auto BindShortcut = [&](FKey Key, void (ThisClass::*Callback)())
+    const auto BindShortcut = [&](FKey Key, void (ThisClass::*Callback)(), bool bRequiresControl)
     {
         auto* Action = NewObject<UInputAction>(HistoryInput);
-        auto* Chord = NewObject<UInputTriggerChordAction>(Action);
-        Chord->ChordAction = Control;
-        Action->Triggers.Add(Chord);
+        if (bRequiresControl)
+        {
+            auto* Chord = NewObject<UInputTriggerChordAction>(Action);
+            Chord->ChordAction = Control;
+            Action->Triggers.Add(Chord);
+        }
         Action->Triggers.Add(NewObject<UInputTriggerPressed>(Action));
         HistoryInput->MapKey(Action, Key);
         EnhancedComponent->BindAction(Action, ETriggerEvent::Triggered, this, Callback);
     };
-    BindShortcut(EKeys::Z, &ThisClass::UndoShortcut);
-    BindShortcut(EKeys::Y, &ThisClass::RedoShortcut);
+    BindShortcut(EKeys::Z, &ThisClass::UndoShortcut, true);
+    BindShortcut(EKeys::Y, &ThisClass::RedoShortcut, true);
+    BindShortcut(EKeys::Delete, &ThisClass::DeleteSelection, false);
+    BindShortcut(EKeys::F, &ThisClass::FocusSelection, false);
     Input->AddMappingContext(HistoryInput, 1);
 }
 
@@ -158,7 +163,7 @@ void AGravityBallPlayerController::UpdateCamera()
 {
     if (LabCamera)
     {
-        LabCamera->SetActorLocationAndRotation(-CameraRotation.Vector() * CameraDistance, CameraRotation);
+        LabCamera->SetActorLocationAndRotation(CameraPivot - CameraRotation.Vector() * CameraDistance, CameraRotation);
     }
 }
 
@@ -286,6 +291,44 @@ void AGravityBallPlayerController::ApplyHistory(TArray<TArray<FGravityBallDesign
     To.Add(Construction->GetDesign());
     Construction->RestoreDesign(From.Pop(EAllowShrinking::No));
     SelectBall(GetSelectedBall() ? SelectedId : FGuid());
+}
+
+void AGravityBallPlayerController::DeleteSelection()
+{
+    UGravityBallConstruction* Construction = GetConstruction();
+    if (!Construction || !Construction->CanEditDesign() || bDragging || !SelectedId.IsValid()
+        || (Workspace && Workspace->HasParameterFocus()))
+    {
+        return;
+    }
+
+    auto Before = Construction->GetDesign();
+    if (Construction->RemoveBall(SelectedId))
+    {
+        SelectBall(FGuid());
+        RecordEdit(MoveTemp(Before));
+    }
+}
+
+void AGravityBallPlayerController::FocusSelection()
+{
+    const auto* Construction = GetConstruction();
+    if (!Construction || !Construction->CanEditDesign() || bDragging || (Workspace && Workspace->HasParameterFocus()))
+    {
+        return;
+    }
+
+    if (const FGravityBallDesign* Ball = GetSelectedBall())
+    {
+        CameraPivot = Ball->Position * 100.0;
+        CameraDistance = FMath::Clamp(Ball->Radius * 400.0, 150.0, 15000.0);
+    }
+    else
+    {
+        CameraPivot = FVector::ZeroVector;
+        CameraDistance = 950.0f;
+    }
+    UpdateCamera();
 }
 
 void AGravityBallPlayerController::UndoShortcut()

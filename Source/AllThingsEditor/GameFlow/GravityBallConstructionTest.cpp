@@ -155,6 +155,19 @@ bool FGravityBallConstructionTest::RunTest(const FString& Parameters)
     WorkspaceController->Redo();
     WorkspaceController->Redo();
     TestTrue(TEXT("Redo retains ball identity and all edited parameters"), Construction->GetDesign().Last() == Moved);
+    WorkspaceController->SelectBall(Placed);
+    SendKey(EKeys::F, IE_Pressed);
+    SendKey(EKeys::F, IE_Released);
+    TestEqual(TEXT("Focus centers on selected ball"), WorkspaceController->CameraPivot, Moved.Position * 100.0);
+    SendKey(EKeys::Delete, IE_Pressed);
+    SendKey(EKeys::Delete, IE_Released);
+    TestEqual(TEXT("Delete removes selected ball"), Construction->GetDesign().Num(), 2);
+    WorkspaceController->Undo();
+    TestTrue(TEXT("Undo delete restores identity and parameters"), Construction->GetDesign().Num() == 3
+        && Construction->GetDesign().Last() == Moved);
+    WorkspaceController->Redo();
+    TestEqual(TEXT("Redo delete removes the same ball again"), Construction->GetDesign().Num(), 2);
+    WorkspaceController->Undo();
     WorkspaceController->Undo();
     WorkspaceController->RecordEdit(Construction->GetDesign());
     TestTrue(TEXT("No-op preserves redo"), WorkspaceController->CanRedo());
